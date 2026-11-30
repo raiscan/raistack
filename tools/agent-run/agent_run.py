@@ -275,9 +275,13 @@ def exclusive_turn(waiting, running, budget):
 def exclusive_wait_reason(job, running, turn):
     blocker, phase = turn
     if blocker and (phase == "running" or blocker["id"] != job["id"] or running):
+        if phase == "draining" and not running:
+            phase = "has priority"
         return f"Exclusive job {blocker['label'] or blocker['id']} {phase}"
     if job.get("exclusive") and running:
         return "Waiting for running jobs to finish"
+    if job.get("exclusive") and not blocker:
+        return "Exclusive job must reach the front"
     return None
 
 
@@ -298,7 +302,7 @@ def select(waiting, running, budget, now, has_slot, turn):
     for job in waiting:
         if not budget.allows(job):
             continue
-        if (not job.get("exclusive") or not running) and (
+        if (not job.get("exclusive") or blocker is not None) and (
                 fits(job, *available) and not gpu_conflict(job, running)):
             return job["id"]
         if should_drain(job, running, budget, now):

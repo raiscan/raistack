@@ -89,6 +89,25 @@ class DashboardTests(unittest.TestCase):
                          (16 * GIB, 12 * GIB, 13 * GIB))
         self.assertEqual(result["waiting"][0]["admission"], "Live VRAM headroom")
 
+    def test_idle_backfill_skips_exclusive_waiter_behind_aged_head(self):
+        self.record(self.state / "config.json", {"aging_seconds": 5}, locked=False)
+        self.record(self.state / "waiting" / "large.json", self.job("large", queued=self.now - 20, mem=12 * GIB))
+        self.record(self.state / "waiting" / "bench.json", self.job("bench", exclusive=True))
+        self.record(self.state / "waiting" / "small.json", self.job("small", queued=self.now - 1))
+        with patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 15 * GIB, 1)):
+            large, bench, small = self.source()["waiting"]
+        self.assertEqual(large["admission"], "Live memory headroom")
+        self.assertEqual(bench["admission"], "Exclusive job must reach the front")
+        self.assertEqual(small["admission"], "Ready in this snapshot")
+
+    def test_idle_exclusive_head_holds_priority_without_draining(self):
+        self.record(self.state / "waiting" / "bench.json", self.job("bench", exclusive=True, mem=12 * GIB))
+        self.record(self.state / "waiting" / "small.json", self.job("small", queued=self.now - 1))
+        with patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 15 * GIB, 1)):
+            bench, small = self.source()["waiting"]
+        self.assertEqual(bench["admission"], "Live memory headroom")
+        self.assertEqual(small["admission"], "Exclusive job bench has priority")
+
     def test_snapshot_explains_exclusive_gpu_waits(self):
         self.record(self.state / "slot-0.lock", self.job("model", started=self.now - 4, vram=GIB))
         self.record(self.state / "waiting" / "solo.json", self.job("solo", gpu_exclusive=True))
