@@ -281,6 +281,11 @@ def exclusive_wait_reason(job, running, turn):
     return None
 
 
+def should_drain(job, running, budget, now):
+    # An idle queue cannot free more capacity by waiting for its own jobs.
+    return bool(running) and now - job["queued"] >= budget.aging
+
+
 def select(waiting, running, budget, now, has_slot, turn):
     if not has_slot:
         return None
@@ -296,8 +301,7 @@ def select(waiting, running, budget, now, has_slot, turn):
         if (not job.get("exclusive") or not running) and (
                 fits(job, *available) and not gpu_conflict(job, running)):
             return job["id"]
-        if now - job["queued"] >= budget.aging:
-            # Drain instead of admitting more short jobs ahead of an aged head.
+        if should_drain(job, running, budget, now):
             break
     return None
 

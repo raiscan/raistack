@@ -13,7 +13,7 @@ import time
 
 from agent_run import (SLOTS, budget_for, configured_gpu, display_command, exclusive_claim,
                        exclusive_turn, exclusive_wait_reason, gpu_conflict, headroom,
-                       host_resources, ordered_waiters, request_flags, select)
+                       host_resources, ordered_waiters, request_flags, select, should_drain)
 from agent_run_usage import TICKS_PER_SECOND, accuracy, process_rows, process_tree, recommend
 
 DEFAULT_PORT = 8767
@@ -307,7 +307,7 @@ def admission_reasons(waiting, running, budget, now, complete):
             reason = "Exceeds machine budget"
         elif conflict := exclusive_wait_reason(job, running, turn):
             reason = conflict
-            draining = draining or now - job["queued"] >= budget.aging
+            draining = draining or should_drain(job, running, budget, now)
         elif not has_slot:
             reason = "All lease slots occupied"
         elif earlier_ready:
@@ -331,7 +331,7 @@ def admission_reasons(waiting, running, budget, now, complete):
             if conflict := gpu_conflict(job, running):
                 limits.append(conflict)
             reason = " · ".join(limits)
-            draining = now - job["queued"] >= budget.aging
+            draining = should_drain(job, running, budget, now)
         job.update(position=position, admission=reason)
 
 

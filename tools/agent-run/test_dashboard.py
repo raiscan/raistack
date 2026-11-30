@@ -68,6 +68,15 @@ class DashboardTests(unittest.TestCase):
         self.assertGreaterEqual(waiting[0]["wait_seconds"], 10)
         self.assertEqual(result["machine"]["reserve_mem"], 6 * GIB)
 
+    def test_idle_queue_backfills_behind_aged_waiter_blocked_by_live_memory(self):
+        self.record(self.state / "waiting" / "large.json", self.job("large", mem=12 * GIB))
+        self.record(self.state / "waiting" / "small.json", self.job("small", queued=self.now - 1))
+        self.record(self.state / "config.json", {"aging_seconds": 5}, locked=False)
+        with patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 15 * GIB, 1)):
+            large, small = self.source()["waiting"]
+        self.assertEqual(large["admission"], "Live memory headroom")
+        self.assertEqual(small["admission"], "Ready in this snapshot")
+
     def test_snapshot_reports_vram_reservations(self):
         self.record(self.state / "config.json", {"reserve_vram": "0"}, locked=False)
         self.record(self.state / "slot-0.lock", self.job("model", started=self.now - 4, vram=12 * GIB))
