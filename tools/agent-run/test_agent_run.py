@@ -33,6 +33,23 @@ while not (root / (name + '.stop')).exists():
     time.sleep(.02)
 """
 
+TREE_JOB = """
+import subprocess, sys
+
+worker = '''
+import time
+allocation = bytearray(24 << 20)
+for i in range(0, len(allocation), 4096):
+    allocation[i] = 1
+wall = time.monotonic() + 1.2
+cpu = time.process_time() + .12
+while time.monotonic() < wall or time.process_time() < cpu:
+    pass
+'''
+children = [subprocess.Popen([sys.executable, "-c", worker]) for _ in range(2)]
+assert [child.wait() for child in children] == [0, 0]
+"""
+
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
@@ -408,6 +425,97 @@ while True:
         result = self.cli("--cores", "5", "--", sys.executable, "-c", "raise SystemExit(99)")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("exceeds machine budget", result.stderr)
+
+    def test_usage_history_aggregates_cpu_and_concurrent_rss_of_children(self):
+        result = self.cli("--cores", "2", "--mem", "256M", "--label", "forks",
+                          "--", sys.executable, "-c", TREE_JOB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line, = (self.state / "telemetry.jsonl").read_text().splitlines()
+        event = json.loads(line)
+        self.assertEqual(event["label"], "forks")
+        self.assertEqual(event["command"], Path(sys.executable).name + " …")
+        self.assertNotIn("allocation", line)
+        used = event["usage"]
+        self.assertGreaterEqual(used["wall_seconds"], 1.2)
+        self.assertGreaterEqual(used["avg_cores"] * used["wall_seconds"], .24)
+        self.assertGreaterEqual(used["peak_cores"], used["avg_cores"])
+        self.assertGreaterEqual(used["peak_rss"], 48 << 20)
+        self.assertIsNone(used["peak_vram"])
+        self.assertIn("--mem", self.cli("--suggest", "--label", "forks").stdout)
+
+    def test_usage_feedback_follows_command_output_and_preserves_exit_code(self):
+        command = "import sys; print('from command', file=sys.stderr); sys.exit(47)"
+        result = self.cli("--cores", "1", "--mem", "1M", "--est", "20m",
+                          "--", sys.executable, "-c", command)
+        self.assertEqual(result.returncode, 47)
+        self.assertEqual(len(result.stderr.splitlines()), 2, result.stderr)
+        command_output, feedback = result.stderr.splitlines()
+        self.assertEqual(command_output, "from command")
+        self.assertIn("requested 1 core / 1M / 20m", feedback)
+        self.assertIn("OVER-USED memory", feedback)
+        self.assertIn("over-asked time", feedback)
+        self.assertIn("Next time: --cores", feedback)
+
+    def test_suggestion_rounds_up_measured_peaks_and_wall_time(self):
+        from agent_run_usage import recommend
+
+        usage = dict(peak_cores=7.3, peak_rss=400 << 20, peak_vram=700 << 20, wall_seconds=602)
+        self.assertEqual(recommend(usage),
+                         dict(cores=8, mem=512 << 20, vram=832 << 20, estimate=780))
+        usage.update(peak_cores=.3, peak_vram=None, wall_seconds=2.1)
+        self.assertEqual(recommend(usage), dict(cores=1, mem=512 << 20, estimate=3))
+
+    def test_suggest_uses_recent_successes_for_selected_command_shape(self):
+        older = [self.usage_event("make test", cores=20) for _ in range(2)]
+        recent = [self.usage_event("make test", cores=2.2) for _ in range(4)]
+        recent.append(self.usage_event("make test", cores=1.2))
+        failed = self.usage_event("make test", cores=25, exit_code=1)
+        other = self.usage_event("make build", cores=4.1)
+        self.write_events([*older, *recent, failed, other])
+        suggest = ("--suggest", "--label", "repeat")
+        self.assertEqual(self.cli(*suggest).stdout.strip(), "--cores 5 --mem 128M --est 12s")
+        self.assertEqual(self.cli(*suggest, "--", "make", "test").stdout.strip(),
+                         "--cores 3 --mem 128M --est 12s")
+
+    def test_stats_counts_accuracy_by_label_and_accepts_legacy_events(self):
+        legacy = dict(exit_code=0, wait_seconds=2, hold_seconds=30)
+        self.write_events([legacy, self.usage_event("make test", cores=2.2),
+                           self.usage_event("make test", cores=1.0)])
+        result = self.cli("--stats")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("3 completed, 0 nonzero exits", result.stdout)
+        self.assertIn("repeat: 2 measured, 1 over-used, 2 over-asked", result.stdout)
+        self.write_events([dict(legacy, label="repeat", command="make test")])
+        result = self.cli("--suggest", "--label", "repeat")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("No measured successful runs", result.stderr)
+
+    @staticmethod
+    def usage_event(command, *, cores, exit_code=0):
+        return dict(label="repeat", command=command, cores=2, mem=256 << 20, estimate=30,
+                    exit_code=exit_code, wait_seconds=1, hold_seconds=10,
+                    usage=dict(wall_seconds=10, peak_cores=cores, avg_cores=1,
+                               peak_rss=80 << 20, peak_vram=None))
+
+    def write_events(self, events):
+        (self.state / "telemetry.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+
+    def test_vram_sampling_counts_inherited_drm_clients_once(self):
+        from agent_run_usage import resident_vram
+
+        proc = self.root / "proc"
+        for pid, client, field, amount in ((100, 1, "drm-resident-vram", 128),
+                                           (101, 1, "drm-resident-vram", 128),
+                                           (102, 2, "drm-memory-vram", 64)):
+            fd = proc / str(pid) / "fd"
+            fd.mkdir(parents=True)
+            (fd / "7").symlink_to("/dev/dri/renderD128")
+            info = fd.with_name("fdinfo")
+            info.mkdir()
+            (info / "7").write_text(f"drm-pdev:\t0000:03:00.0\ndrm-client-id:\t{client}\n"
+                                    f"{field}:\t{amount} MiB\n")
+        self.assertEqual(resident_vram(proc, {100, 101, 102}), 192 << 20)
+        self.assertIsNone(resident_vram(proc, {103}))
 
 
 class UpdateTests(unittest.TestCase):
