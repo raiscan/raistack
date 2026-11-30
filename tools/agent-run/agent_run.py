@@ -69,7 +69,10 @@ def display_duration(seconds):
 
 def request_flags(request):
     def size(amount):
-        return f"{amount >> 30}G" if amount % GIB == 0 else f"{amount >> 20}M"
+        for unit, step in (("G", GIB), ("M", 1 << 20), ("K", 1 << 10)):
+            if amount % step == 0:
+                return f"{amount // step}{unit}"
+        return str(amount)
 
     flags = (f"--cores {request['cores']} --mem {size(request['mem'])} "
              f"--est {display_duration(request['estimate'])}")
@@ -93,7 +96,7 @@ def feedback(job):
     return (f"agent-run: requested {job_resources(job)} / {display_duration(job['estimate'])}; "
             f"used peak {used['peak_cores']:.1f} cores (avg {used['avg_cores']:.1f}), "
             f"peak {display_memory(used['peak_rss'])} RSS{vram}, ran {display_duration(used['wall_seconds'])}. "
-            f"{assessment}Next time: {request_flags(recommend(used))}")
+            f"{assessment}Next time: {request_flags(recommend(used, job['vram']))}")
 
 
 def uses_gpu(job):
@@ -409,6 +412,8 @@ class Queue:
                         if not acquire(lease):
                             raise RuntimeError("Slot unexpectedly changed under the admission gate")
                         job["started"] = now
+                        if uses_gpu(job):
+                            job["gpu"] = budget.gpu
                         write_record(lease, job)
                         path.unlink()
                         if next_claim == selected:
@@ -525,7 +530,7 @@ class Queue:
             command = event["command"]
             if shape is None or command == shape:
                 latest = command
-                recent[command].append(recommend(event["usage"]))
+                recent[command].append(recommend(event["usage"], event.get("vram", 0)))
         if not recent:
             print(f"agent-run: No measured successful runs for {json.dumps(label)}", file=sys.stderr)
             return 1
@@ -563,7 +568,7 @@ class Signals:
         else:
             self.forward(signum)
 
-    def run(self, command, lease, java_cores, measure_gpu):
+    def run(self, command, lease, java_cores, gpu):
         if self.pending:
             return 128 + self.pending, None
 
@@ -585,7 +590,7 @@ class Signals:
         # A signal received while Popen was creating the group is still pending.
         if self.pending:
             self.forward(self.pending)
-        sampler = UsageSampler(self.child.pid, started, measure_gpu)
+        sampler = UsageSampler(self.child.pid, started, gpu)
         try:
             _, status, rusage = os.wait4(self.child.pid, 0)
             ended = time.monotonic()
@@ -740,7 +745,7 @@ def main(argv=None):
             try:
                 with queue.admission(job, signals) as lease:
                     code, used = signals.run(command, lease, cores if args.java_cores else None,
-                                             uses_gpu(job))
+                                             job.get("gpu"))
                     if used is not None:
                         job["usage"] = used
                     try:

@@ -504,18 +504,48 @@ while True:
         from agent_run_usage import resident_vram
 
         proc = self.root / "proc"
-        for pid, client, field, amount in ((100, 1, "drm-resident-vram", 128),
-                                           (101, 1, "drm-resident-vram", 128),
-                                           (102, 2, "drm-memory-vram", 64)):
+        for pid, card, client, field, amount in ((100, "03", 1, "drm-resident-vram", 128),
+                                                 (101, "03", 1, "drm-resident-vram", 128),
+                                                 (102, "03", 2, "drm-memory-vram", 64),
+                                                 (103, "04", 1, "drm-resident-vram", 512)):
             fd = proc / str(pid) / "fd"
             fd.mkdir(parents=True)
             (fd / "7").symlink_to("/dev/dri/renderD128")
             info = fd.with_name("fdinfo")
             info.mkdir()
-            (info / "7").write_text(f"drm-pdev:\t0000:03:00.0\ndrm-client-id:\t{client}\n"
+            (info / "7").write_text(f"drm-pdev:\t0000:{card}:00.0\ndrm-client-id:\t{client}\n"
                                     f"{field}:\t{amount} MiB\n")
-        self.assertEqual(resident_vram(proc, {100, 101, 102}), 192 << 20)
-        self.assertIsNone(resident_vram(proc, {103}))
+        self.assertEqual(resident_vram(proc, {100, 101, 102, 103}, "0000:03:00.0"), 192 << 20)
+        self.assertIsNone(resident_vram(proc, {103}, "0000:03:00.0"))
+
+    def test_unmeasured_vram_keeps_the_reservation_in_feedback_and_history(self):
+        self.gpu()
+        result = self.cli("--vram", "123K", "--label", "gpu", "--", "true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("VRAM unmeasured", result.stderr)
+        self.assertIn("--vram 123K", result.stderr)
+        self.assertIn("--vram 123K", self.cli("--suggest", "--label", "gpu").stdout)
+
+    def test_reaped_worker_ticks_contribute_to_peak_once(self):
+        from unittest.mock import patch
+        from agent_run_usage import Process, TICKS_PER_SECOND, UsageSampler
+
+        def row(pid, parent, own, reaped):
+            return Process(pid, "worker", parent, 100, pid,
+                           own * TICKS_PER_SECOND, reaped * TICKS_PER_SECOND, 0)
+
+        sampler = UsageSampler(100, 0, None)
+        sampler.stop()
+        with patch("agent_run_usage.process_rows", side_effect=[
+                {100: row(100, 1, 0, 0), 101: row(101, 100, 1, 0)},
+                {100: row(100, 1, 0, 3)},
+                {100: row(100, 1, 1, 3)}]):
+            sampler.sample(1)
+            self.assertEqual(sampler.peak_cores, 1)
+            sampler.sample(2)
+            self.assertEqual(sampler.peak_cores, 2)
+            sampler.sample(3)
+            self.assertEqual(sampler.peak_cores, 2)
 
 
 class UpdateTests(unittest.TestCase):

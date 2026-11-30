@@ -22,6 +22,7 @@ class Process:
     session: int
     start: int
     ticks: int
+    reaped_ticks: int
     rss: int
 
 
@@ -36,7 +37,8 @@ def process_rows(proc):
             pid = int(path.name)
             rows[pid] = Process(
                 pid, name.partition("(")[2], int(fields[1]), int(fields[3]), int(fields[19]),
-                int(fields[11]) + int(fields[12]), max(0, int(fields[21])) * PAGE_SIZE,
+                int(fields[11]) + int(fields[12]), int(fields[13]) + int(fields[14]),
+                max(0, int(fields[21])) * PAGE_SIZE,
             )
         except (OSError, ValueError, IndexError):
             continue  # A process can exit during the scan.
@@ -57,7 +59,7 @@ def process_tree(rows, roots):
     return members
 
 
-def resident_vram(proc, members):
+def resident_vram(proc, members, device):
     clients = {}
     for pid in members:
         path = proc / str(pid)
@@ -71,7 +73,9 @@ def resident_vram(proc, members):
                     continue
                 with (path / "fdinfo" / fd.name).open() as stream:
                     info = dict(line.split(":", 1) for line in stream.read(8192).splitlines() if ":" in line)
-                key = info["drm-pdev"].strip(), info["drm-client-id"].strip()
+                if info["drm-pdev"].strip() != device:
+                    continue
+                key = info["drm-client-id"].strip()
                 amount, unit = (info.get("drm-resident-vram") or info["drm-memory-vram"]).split()
                 size = int(amount) * VRAM_UNITS[unit]
             except (OSError, KeyError, ValueError):
@@ -82,12 +86,13 @@ def resident_vram(proc, members):
 
 
 class UsageSampler:
-    def __init__(self, pid, started, measure_gpu, proc=Path("/proc")):
+    def __init__(self, pid, started, gpu, proc=Path("/proc")):
         self.pid = pid
         self.proc = proc
         self.started = self.sampled = started
-        self.measure_gpu = measure_gpu
-        self.ticks = {}
+        self.gpu = gpu
+        self.observed = set()
+        self.ticks = 0
         self.peak_cores = 0.
         self.peak_rss = 0
         self.peak_vram = None
@@ -111,19 +116,23 @@ class UsageSampler:
         rows = process_rows(self.proc)
         # The command starts a fresh session. Follow its ancestry and retain
         # observed children that later reparent or move into another session.
-        roots = [p.pid for p in rows.values() if p.session == self.pid or (p.pid, p.start) in self.ticks]
+        roots = [p.pid for p in rows.values() if p.session == self.pid or (p.pid, p.start) in self.observed]
         members = process_tree(rows, roots)
         rss = ticks = 0
         for pid in members:
             process = rows[pid]
             key = pid, process.start
             rss += process.rss
-            ticks += max(0, process.ticks - self.ticks.get(key, 0))
-            self.ticks[key] = process.ticks
+            ticks += process.ticks + process.reaped_ticks
+            self.observed.add(key)
         self.peak_rss = max(rss, self.peak_rss)
-        self.peak_cores = max(self.peak_cores, ticks / TICKS_PER_SECOND / (now - self.sampled))
+        # Reaping transfers CPU ticks to the parent's counters. Compare tree
+        # totals so the same ticks aren't counted again after that transfer.
+        delta = max(0, ticks - self.ticks)
+        self.ticks = max(ticks, self.ticks)
+        self.peak_cores = max(self.peak_cores, delta / TICKS_PER_SECOND / (now - self.sampled))
         self.sampled = now
-        if self.measure_gpu and (vram := resident_vram(self.proc, members)) is not None:
+        if self.gpu and (vram := resident_vram(self.proc, members, self.gpu)) is not None:
             self.peak_vram = max(vram, self.peak_vram or 0)
 
     def stop(self):
@@ -138,7 +147,7 @@ class UsageSampler:
                     peak_rss=max(self.peak_rss, rusage.ru_maxrss << 10), peak_vram=self.peak_vram)
 
 
-def recommend(usage):
+def recommend(usage, reserved_vram=0):
     def reserve_memory(peak):
         return max(1, math.ceil(peak * 1.15 / MEMORY_STEP)) * MEMORY_STEP
 
@@ -148,6 +157,8 @@ def recommend(usage):
                    estimate=seconds if seconds < 60 else ((seconds + 59) // 60) * 60)
     if usage["peak_vram"]:
         request["vram"] = reserve_memory(usage["peak_vram"])
+    elif reserved_vram:
+        request["vram"] = reserved_vram
     return request
 
 

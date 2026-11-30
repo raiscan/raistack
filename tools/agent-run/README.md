@@ -146,8 +146,9 @@ RSS is a floor for peak RSS. RSS can count shared pages more than once. Short
 forks and spikes between samples can escape the sampled peaks, and detached,
 unobserved children and background work after command exit may be missed.
 For GPU reservations or exclusivity flags, per-client DRM fdinfo provides peak
-resident VRAM where the driver exposes it. Shared DRM descriptors count once.
-Unavailable VRAM stays unmeasured.
+resident VRAM on the queue's configured GPU where the driver exposes it.
+Shared DRM descriptors count once. Suggestions retain the original VRAM
+reservation when there is no positive VRAM measurement.
 
 `--suggest` takes the largest measurements per resource from the last five
 successful runs for the selected label and shape. CPU rounds up from the
