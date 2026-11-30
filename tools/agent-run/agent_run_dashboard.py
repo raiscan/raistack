@@ -11,7 +11,8 @@ import stat
 import threading
 import time
 
-from agent_run import (SLOTS, budget_for, configured_gpu, display_command, gpu_conflict, headroom,
+from agent_run import (SLOTS, budget_for, configured_gpu, display_command, exclusive_claim,
+                       exclusive_turn, exclusive_wait_reason, gpu_conflict, headroom,
                        host_resources, ordered_waiters, select)
 
 DEFAULT_PORT = 8767
@@ -287,6 +288,7 @@ def agent_jobs(paths, locks, processes, warnings, now, *, running):
             command=text(record.get("command")) or processes.command(holder),
             owner_chain=processes.chain(holder),
             cores=cores, mem=mem, vram=vram, gpu_exclusive=record.get("gpu_exclusive") is True,
+            exclusive=record.get("exclusive") is True,
             estimate=estimate, queued=queued,
             wait_seconds=elapsed(started if running else now, queued), held_seconds=held,
             remaining_seconds=max(0, estimate - held) if running else None,
@@ -296,7 +298,8 @@ def agent_jobs(paths, locks, processes, warnings, now, *, running):
 
 def admission_reasons(waiting, running, budget, now, complete):
     has_slot = len(running) < SLOTS
-    selected = select(waiting, running, budget, now, has_slot) if budget and complete else None
+    turn = exclusive_turn(waiting, running, budget) if budget and complete else (None, None)
+    selected = select(waiting, running, budget, now, has_slot, turn) if budget and complete else None
     cores, mem, vram = headroom(running, budget) if budget else (0, 0, 0)
     draining = False
     earlier_ready = False
@@ -305,6 +308,9 @@ def admission_reasons(waiting, running, budget, now, complete):
             reason = "Admission unknown"
         elif not budget.allows(job):
             reason = "Exceeds machine budget"
+        elif conflict := exclusive_wait_reason(job, running, turn):
+            reason = conflict
+            draining = draining or now - job["queued"] >= budget.aging
         elif not has_slot:
             reason = "All lease slots occupied"
         elif earlier_ready:
@@ -325,8 +331,7 @@ def admission_reasons(waiting, running, budget, now, complete):
             if job["vram"] and job["vram"] > vram:
                 limits.append("Live VRAM headroom" if job["vram"] > budget.live_vram
                               else "Reserved VRAM capacity")
-            active = [other for other in running if other["liveness"] == "active"]
-            if conflict := gpu_conflict(job, active):
+            if conflict := gpu_conflict(job, running):
                 limits.append(conflict)
             reason = " · ".join(limits)
             draining = now - job["queued"] >= budget.aging
@@ -354,7 +359,8 @@ def recent_jobs(state, warnings):
         if None in (waited, held, when) or when > 8.64e12 or type(code) is not int:
             continue
         recent.append(dict(time=when, label=text(event.get("label")), cwd=text(event.get("cwd")),
-                           wait_seconds=waited, hold_seconds=held, exit_code=code))
+                           wait_seconds=waited, hold_seconds=held, exit_code=code,
+                           exclusive=event.get("exclusive") is True))
         if len(recent) == 20:
             break
     return recent
@@ -490,7 +496,13 @@ class Snapshot:
             (self.state / f"slot-{i}.lock" for i in range(SLOTS)), locks, processes, warnings, now, running=True)
         waiting, complete_waiting = agent_jobs(
             sorted((self.state / "waiting").glob("*.json")), locks, processes, warnings, now, running=False)
-        waiting = ordered_waiters(waiting, now, budget.aging if budget else 300)
+        try:
+            claim = exclusive_claim(self.state)
+        except OSError:
+            warnings.append("The machine-exclusive drain marker could not be read.")
+            complete_waiting = False
+            claim = None
+        waiting = ordered_waiters(waiting, now, budget.aging if budget else 300, claim)
         admission_reasons(waiting, running, budget, now, locks.available and complete_running and complete_waiting)
         machine.update(reserved_cores=sum(job["cores"] for job in running if job["liveness"] == "active"),
                        reserved_mem=sum(job["mem"] for job in running if job["liveness"] == "active"),

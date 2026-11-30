@@ -288,6 +288,88 @@ while True:
             self.stop_job(name)
             self.assertEqual(job.wait(timeout=5), 0)
 
+    def test_machine_exclusive_head_drains_and_blocks_new_jobs(self):
+        first = self.job("first", 1, "1M")
+        self.started("first")
+        bench = self.job("bench", 1, "1M", flags=("--exclusive",))
+        self.wait_for(lambda: (self.state / "exclusive-drain").is_symlink())
+        self.assertTrue(self.status_has("Exclusive job bench draining"))
+        later = self.job("later", 1, "1M", "1s")
+        self.wait_for(lambda: self.status_has("waiting later"))
+        self.assertFalse((self.root / "bench.pid").exists())
+        self.assertFalse((self.root / "later.pid").exists())
+
+        self.stop_job("first")
+        self.assertEqual(first.wait(timeout=5), 0)
+        self.started("bench")
+        self.assertTrue(self.status_has("Exclusive job bench running"))
+        self.assertFalse((self.root / "later.pid").exists())
+        self.stop_job("bench")
+        self.assertEqual(bench.wait(timeout=5), 0)
+        self.started("later")
+        self.assertIn("1 machine-exclusive", self.cli("--stats").stdout)
+
+    def test_machine_exclusive_jobs_follow_queue_order_until_draining(self):
+        self.job("first", 1, "1M", flags=("--exclusive",))
+        self.started("first")
+        self.job("long", 1, "1M", flags=("--exclusive",))
+        self.wait_for(lambda: self.status_has("waiting long"))
+        self.job("short", 1, "1M", "1s", flags=("--exclusive",))
+        self.wait_for(lambda: self.status_has("waiting short"))
+        self.stop_job("first")
+        self.started("short")
+        self.assertFalse((self.root / "long.pid").exists())
+        self.stop_job("short")
+        self.started("long")
+
+    def test_killed_machine_exclusive_launcher_still_excludes_until_child_exits(self):
+        bench = self.job("bench", 1, "1M", flags=("--exclusive",))
+        self.started("bench")
+        fd = os.pidfd_open(int((self.root / "bench.pid").read_text()))
+        self.addCleanup(os.close, fd)
+        self.addCleanup(self.kill_child, fd)
+        bench.kill()
+        self.assertEqual(bench.wait(timeout=5), -signal.SIGKILL)
+        self.job("next", 1, "1M")
+        self.wait_for(lambda: self.status_has("Exclusive job bench running")
+                      and self.status_has("waiting next"))
+        self.assertFalse((self.root / "next.pid").exists())
+        self.kill_child(fd)
+        self.started("next")
+
+    def test_killed_machine_exclusive_waiter_reopens_admission(self):
+        self.job("first", 1, "1M")
+        self.started("first")
+        bench = self.job("bench", 1, "1M", flags=("--exclusive",))
+        self.wait_for(lambda: (self.state / "exclusive-drain").is_symlink())
+        self.job("next", 1, "1M")
+        self.wait_for(lambda: self.status_has("waiting next"))
+        bench.kill()
+        self.assertEqual(bench.wait(timeout=5), -signal.SIGKILL)
+        self.started("next")
+        self.assertTrue(self.status_has("running first"))
+
+    def test_machine_exclusive_composes_with_gpu_exclusive_and_vram(self):
+        self.gpu(used=16 << 30)
+        bench = self.job("bench", 1, "1M", flags=("--exclusive", "--gpu-exclusive", "--vram", "1G"))
+        self.wait_for(lambda: self.status_has("waiting bench"))
+        self.assertFalse((self.root / "bench.pid").exists())
+        self.gpu()
+        self.started("bench")
+        self.job("gpu", 1, "1M", flags=("--gpu-exclusive",))
+        self.wait_for(lambda: self.status_has("waiting gpu"))
+        self.assertTrue(self.status_has("Exclusive job bench running"))
+        self.stop_job("bench")
+        self.assertEqual(bench.wait(timeout=5), 0)
+        self.started("gpu")
+
+    def test_machine_exclusive_preserves_java_core_hint_without_gpu(self):
+        command = ("--", sys.executable, "-c", "import os; print(os.environ['JAVA_TOOL_OPTIONS'])")
+        self.env["JAVA_TOOL_OPTIONS"] = "-Dexample=kept"
+        result = self.cli("--exclusive", "--cores", "2", "--java-cores", *command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "-Dexample=kept -XX:ActiveProcessorCount=2")
+
     def test_vram_request_without_gpu_or_over_budget_fails(self):
         command = ("--", sys.executable, "-c", "raise SystemExit(99)")
         result = self.cli("--vram", "1G", *command)

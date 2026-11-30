@@ -313,7 +313,9 @@
     el("span", {title: "Reserved cores"}, icon("cpu", "sm"), num(job.cores)),
     el("span", {title: "Reserved memory"}, icon("mem", "sm"), bytes(job.mem)),
     job.vram ? el("span", {title: "Reserved GPU memory"}, icon("gpu", "sm"), bytes(job.vram)) : null,
-    job.gpu_exclusive ? el("span", {title: "Exclusive GPU use"}, icon("lock", "sm"), "GPU") : null);
+    job.gpu_exclusive && !job.exclusive ? el("span", {title: "Exclusive GPU use"}, icon("lock", "sm"), "GPU") : null);
+  const exclusiveBadge = job => job.exclusive
+    ? el("span", {class: "chip violet"}, icon("lock", "sm"), "Machine exclusive") : null;
 
   const REASONS = [
     [/ready/, "green", "play"], [/drain|aged/, "quiet", "drain"], [/exceed/, "red", "alert"],
@@ -341,7 +343,7 @@
     const label = job.label || job.id || "Job";
     const command = job.command && job.command.split(" ")[0] !== label ? meta("term", el("span", {class: "mono"}, job.command)) : null;
     return el("td", {class: "grow"},
-      el("div", {class: "title"}, label, times > 1 ? el("span", {class: "times num"}, `×${times}`) : null,
+      el("div", {class: "title"}, label, times > 1 ? el("span", {class: "times num"}, `×${times}`) : null, exclusiveBadge(job),
         job.liveness === "unverified" ? el("span", {class: "chip amber", title: "Lease ownership could not be verified"}, icon("alert", "sm"), "Unverified") : null),
       el("div", {class: "sub"}, command, shortPath(job.cwd || job.worktree), origin(job.owner_chain)), extra);
   }
@@ -367,7 +369,7 @@
   function fold(jobs) {
     const groups = [];
     for (const job of jobs) {
-      const key = [job.label, job.command, job.cwd || job.worktree, job.cores, job.mem, job.vram, job.gpu_exclusive, job.admission].join("\0");
+      const key = [job.label, job.command, job.cwd || job.worktree, job.cores, job.mem, job.vram, job.gpu_exclusive, job.exclusive, job.admission].join("\0");
       const last = groups.at(-1);
       if (last && last.key === key) last.jobs.push(job); else groups.push({key, jobs: [job]});
     }
@@ -390,7 +392,7 @@
       jobs.map(job => {
         const good = job.exit_code === 0;
         return el("tr", null, lead(good ? "ok" : "fail", good ? "check" : "x"),
-          el("td", {class: "grow"}, el("div", {class: "title"}, job.label || "Job", good ? null : el("span", {class: "chip red"}, `exit ${job.exit_code}`)),
+          el("td", {class: "grow"}, el("div", {class: "title"}, job.label || "Job", exclusiveBadge(job), good ? null : el("span", {class: "chip red"}, `exit ${job.exit_code}`)),
             el("div", {class: "sub"}, shortPath(job.cwd))),
           el("td", {class: "num r hide-sm"}, dur(job.wait_seconds)), el("td", {class: "num r"}, dur(job.hold_seconds)),
           el("td", {class: "num r faint", title: ok(job.time) ? new Date(job.time * 1000).toLocaleString() : null}, ago(job.time)));

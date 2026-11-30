@@ -17,6 +17,7 @@ GIB = 1 << 30
 SLOTS = 64
 POLL_SECONDS = .25
 LEASE_ENV = "AGENT_RUN_LEASE_FD"
+EXCLUSIVE_DRAIN = "exclusive-drain"
 FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
@@ -50,6 +51,8 @@ def resources(cores, mem, vram=0):
 
 def job_resources(job):
     text = resources(job["cores"], job["mem"], job.get("vram", 0))
+    if job.get("exclusive"):
+        return text + " / exclusive machine"
     return text + " / exclusive GPU" if job.get("gpu_exclusive") else text
 
 
@@ -181,9 +184,18 @@ def budget_for(config, host, gpu=None):
                   vram, total_vram - used_vram - reserve_vram, reserve_vram, total_vram, address)
 
 
-def ordered_waiters(waiting, now, aging):
+def exclusive_claim(state):
+    try:
+        return os.readlink(state / EXCLUSIVE_DRAIN)
+    except FileNotFoundError:
+        return None
+
+
+def ordered_waiters(waiting, now, aging, claim=None):
     def priority(job):
         arrival = job["queued"]
+        if job.get("exclusive") and job["id"] == claim:
+            return (-1, arrival, job["id"])
         if now - arrival >= aging:
             return (0, arrival, job["id"])
         return (1, job["estimate"], arrival, job["id"])
@@ -207,14 +219,39 @@ def fits(job, cores, mem, vram):
     return job["cores"] <= cores and job["mem"] <= mem and (not need or need <= vram)
 
 
-def select(waiting, running, budget, now, has_slot):
+def exclusive_turn(waiting, running, budget):
+    for job in running:
+        if job.get("exclusive"):
+            return job, "running"
+    head = next((job for job in waiting if budget.allows(job)), None)
+    if head and head.get("exclusive"):
+        return head, "draining"
+    return None, None
+
+
+def exclusive_wait_reason(job, running, turn):
+    blocker, phase = turn
+    if blocker and (phase == "running" or blocker["id"] != job["id"] or running):
+        return f"Exclusive job {blocker['label'] or blocker['id']} {phase}"
+    if job.get("exclusive") and running:
+        return "Waiting for running jobs to finish"
+    return None
+
+
+def select(waiting, running, budget, now, has_slot, turn):
     if not has_slot:
         return None
+    blocker, _ = turn
+    if blocker:
+        if running:
+            return None
+        waiting = [blocker]
     available = headroom(running, budget)
     for job in waiting:
         if not budget.allows(job):
             continue
-        if fits(job, *available) and not gpu_conflict(job, running):
+        if (not job.get("exclusive") or not running) and (
+                fits(job, *available) and not gpu_conflict(job, running)):
             return job["id"]
         if now - job["queued"] >= budget.aging:
             # Drain instead of admitting more short jobs ahead of an aged head.
@@ -291,21 +328,8 @@ class Queue:
 
     @contextmanager
     def admission(self, job, signals):
+        waiter = None
         lease = None
-        with self.gate():
-            self.check_size(job, self.budget())
-            fd, name = tempfile.mkstemp(suffix=".json", dir=self.waiting)
-            path = Path(name)
-            waiter = os.fdopen(fd, "w")
-            try:
-                acquire(waiter)
-                job.update(id=path.stem, queued=time.monotonic())
-                write_record(waiter, job)
-            except BaseException:
-                waiter.close()
-                path.unlink()
-                raise
-
         try:
             notice = 0
             while not signals.pending:
@@ -313,9 +337,33 @@ class Queue:
                     now = time.monotonic()
                     budget = self.budget()
                     self.check_size(job, budget)
-                    waiting = ordered_waiters(self.waiters(prune=True), now, budget.aging)
+                    if waiter is None:
+                        fd, name = tempfile.mkstemp(suffix=".json", dir=self.waiting)
+                        path = Path(name)
+                        waiter = os.fdopen(fd, "w")
+                        try:
+                            acquire(waiter)
+                            job.update(id=path.stem, queued=now)
+                            write_record(waiter, job)
+                        except BaseException:
+                            waiter.close()
+                            waiter = None
+                            path.unlink()
+                            raise
+                    claim = exclusive_claim(self.root)
+                    waiting = ordered_waiters(self.waiters(prune=True), now, budget.aging, claim)
                     running, free = self.slots()
-                    selected = select(waiting, running, budget, now, free is not None)
+                    turn = exclusive_turn(waiting, running, budget)
+                    blocker, phase = turn
+                    next_claim = blocker["id"] if phase == "draining" else None
+                    drain = self.root / EXCLUSIVE_DRAIN
+                    # Pin the draining turn against shorter arrivals. The marker
+                    # only has meaning while the referenced waiter holds its lock.
+                    if next_claim != claim:
+                        drain.unlink(missing_ok=True)
+                        if next_claim is not None:
+                            drain.symlink_to(next_claim)
+                    selected = select(waiting, running, budget, now, free is not None, turn)
                     if selected == job["id"] and not signals.pending:
                         lease = free.open("a+")
                         if not acquire(lease):
@@ -323,6 +371,8 @@ class Queue:
                         job["started"] = now
                         write_record(lease, job)
                         path.unlink()
+                        if next_claim == selected:
+                            drain.unlink()
                         break
                     ahead = next(index for index, candidate in enumerate(waiting)
                                  if candidate["id"] == job["id"])
@@ -338,13 +388,15 @@ class Queue:
         finally:
             if lease is not None:
                 lease.close()  # Never unlock an open-file description inherited by a child.
-            with self.gate():
-                path.unlink(missing_ok=True)
-                waiter.close()
+            if waiter is not None:
+                with self.gate():
+                    path.unlink(missing_ok=True)
+                    waiter.close()
 
     @staticmethod
     def check_size(job, budget):
-        if uses_gpu(job) and not budget.total_vram:
+        needs_gpu = job.get("vram") or (job.get("gpu_exclusive") and not job.get("exclusive"))
+        if needs_gpu and not budget.total_vram:
             raise ValueError("Request needs the GPU, but no GPU with readable amdgpu VRAM counters was found")
         if not budget.allows(job):
             raise ValueError(f"Request {job_resources(job)} exceeds machine budget "
@@ -355,7 +407,8 @@ class Queue:
             budget = self.budget()
             now = time.monotonic()
             running, _ = self.slots()
-            waiting = ordered_waiters(self.waiters(), now, budget.aging)
+            waiting = ordered_waiters(self.waiters(), now, budget.aging, exclusive_claim(self.root))
+            turn = exclusive_turn(waiting, running, budget)
         print(f"Machine budget {resources(budget.cores, budget.mem)}  |  "
               f"Live headroom {max(0, budget.live_cores):.1f} cores / "
               f"{display_memory(max(0, budget.live_mem))}")
@@ -368,9 +421,12 @@ class Queue:
                 # Escape control characters before displaying caller-supplied text.
                 label = json.dumps(job["label"], ensure_ascii=True)[1:-1]
                 cwd = json.dumps(job["cwd"], ensure_ascii=True)[1:-1]
+                suffix = ""
+                if state == "waiting" and (reason := exclusive_wait_reason(job, running, turn)):
+                    suffix = "  |  " + json.dumps(reason)[1:-1]
                 print(f"{state} {label}  |  pid {job['pid']}  |  "
                       f"{job_resources(job)}  |  "
-                      f"{now - job[since]:.1f}s  |  {cwd}")
+                      f"{now - job[since]:.1f}s  |  {cwd}{suffix}")
 
     def record(self, job, code):
         event = dict(job, time=time.time(), exit_code=code,
@@ -384,7 +440,7 @@ class Queue:
             log.write((json.dumps(event) + "\n").encode("ascii"))
 
     def stats(self):
-        count = failures = 0
+        count = failures = exclusive = 0
         totals, maxima = [0., 0.], [0., 0.]
         try:
             with (self.root / "telemetry.jsonl").open() as log:
@@ -395,12 +451,13 @@ class Queue:
                         continue  # A killed writer can leave a partial record.
                     count += 1
                     failures += event["exit_code"] != 0
+                    exclusive += event.get("exclusive") is True
                     for i, name in enumerate(("wait_seconds", "hold_seconds")):
                         totals[i] += event[name]
                         maxima[i] = max(maxima[i], event[name])
         except FileNotFoundError:
             pass
-        print(f"{count} completed, {failures} nonzero exits")
+        print(f"{count} completed, {failures} nonzero exits, {exclusive} machine-exclusive")
         if count:
             for label, total, maximum in zip(("wait", "hold"), totals, maxima):
                 print(f"{label}: mean {total / count:.2f}s, max {maximum:.2f}s")
@@ -536,7 +593,8 @@ def update(source=None, out=sys.stdout):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, usage=(
-        "%(prog)s [--mem 4G] [--cores 4] [--vram 8G] [--gpu-exclusive] [--est 10m] [--label LABEL] [--java-cores] -- COMMAND ...\n"
+        "%(prog)s [--mem 4G] [--cores 4] [--vram 8G] [--gpu-exclusive] [--exclusive] "
+        "[--est 10m] [--label LABEL] [--java-cores] -- COMMAND ...\n"
         "       %(prog)s --status | --stats | --dashboard [--port N] | --update"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="show running and waiting jobs")
@@ -549,6 +607,7 @@ def main(argv=None):
     parser.add_argument("--vram", help="estimated GPU memory, such as 8G (default: no GPU use)")
     parser.add_argument("--gpu-exclusive", action="store_true",
                         help="run only while no other queued GPU job is running")
+    parser.add_argument("--exclusive", action="store_true", help="run alone on the shared machine")
     parser.add_argument("--est", help="expected run time for queue ordering, such as 10m")
     parser.add_argument("--label", help="name to show in the queue")
     parser.add_argument("--java-cores", action="store_true", help="export a JVM processor-count hint")
@@ -559,7 +618,7 @@ def main(argv=None):
     observation = args.status or args.stats or args.dashboard or args.update
     if args.port is not None and (not args.dashboard or not 0 <= args.port <= 65535):
         parser.error("--port requires --dashboard and must be between 0 and 65535")
-    if observation and (split < len(argv) or args.java_cores or args.gpu_exclusive or any(
+    if observation and (split < len(argv) or args.java_cores or args.gpu_exclusive or args.exclusive or any(
             value is not None for value in (args.mem, args.cores, args.vram, args.est, args.label))):
         parser.error("--status, --stats, --dashboard and --update do not take a command or resource options")
     if not observation and not command:
@@ -585,7 +644,8 @@ def main(argv=None):
         if cores <= 0:
             raise ValueError("--cores must be positive")
         job = dict(cores=cores, mem=mem, vram=0 if args.vram is None else memory(args.vram),
-                   gpu_exclusive=args.gpu_exclusive, estimate=estimate, pid=os.getpid(), cwd=os.getcwd(),
+                   exclusive=args.exclusive, gpu_exclusive=args.gpu_exclusive or args.exclusive,
+                   estimate=estimate, pid=os.getpid(), cwd=os.getcwd(),
                    label=args.label or Path(command[0]).name, command=display_command(command))
         with Signals().installed() as signals:
             try:

@@ -8,6 +8,7 @@ support. The crash test also uses Linux pidfds (Linux 5.3+).
 ln -s "$PWD/agent-run" ~/.local/bin/agent-run
 agent-run --mem 4G --cores 4 --est 10m --label "Build" -- make test
 agent-run --vram 10G --cores 2 --mem 4G --label "Whisper" -- python transcribe.py
+agent-run --exclusive --cores 2 --mem 2G --est 1m --label "Frame timing" -- ./measure
 agent-run --status
 agent-run --stats
 agent-run --dashboard
@@ -28,14 +29,19 @@ needed. Reservations and live checks are advisory. Commands launched outside
 the runner, or jobs that use more than their estimates, can still saturate the
 machine.
 
+Use `--exclusive` for benchmarks and timing measurements that need the shared
+machine to themselves. Keep ordinary builds and tests in the shared queue.
+Machine exclusivity includes the GPU and works without detectable GPU counters.
+Job estimates and hints such as `--cores` with `--java-cores` still apply.
+
 ## GPU memory
 
 Pass `--vram SIZE` for any job that loads a model or other work onto the GPU.
 VRAM is reserved like cores and memory: jobs whose combined `--vram` exceeds
 the GPU budget wait, and the live check also waits while the GPU's measured
-free VRAM (minus the reserve) is below the request. Jobs without `--vram` never
-wait for the GPU. A `--vram` request fails immediately when no GPU budget is
-available or the request is larger than the budget.
+free VRAM (minus the reserve) is below the request. Only jobs with a VRAM
+reservation wait for free VRAM. A `--vram` request fails immediately when no
+GPU budget is available or the request is larger than the budget.
 
 The GPU is read from the amdgpu sysfs counters
 (`/sys/class/drm/card*/device/mem_info_vram_*`). By default the card with the
@@ -49,7 +55,7 @@ yet, so `--vram` requests fail on them.
 Add `--gpu-exclusive` when a job should have the GPU to itself, for example a
 model run that would otherwise share GPU compute with another model. It
 waits until no other `--vram` or exclusive job is running, and while it runs
-no other GPU job starts. Jobs without GPU flags are unaffected. Combine it with
+no other GPU job starts. Shared CPU-only jobs can still run. Combine it with
 `--vram` to also apply the VRAM checks.
 
 Reservations only cover jobs that go through agent-run. A model server that
@@ -94,6 +100,13 @@ atomically. Short estimates get priority and smaller jobs can fill spare
 capacity. After five minutes a waiter gets arrival-order priority. If the
 oldest aged job cannot fit yet, the queue drains capacity for it.
 
+Exclusive waiters use the same estimate and aging order. When an exclusive
+waiter reaches the front, it keeps its turn and admission pauses while all
+running jobs finish. No other job starts while the exclusive command holds its
+lease. Older records can remain in place and count as ordinary jobs. All
+launchers admitting jobs must support `--exclusive` for machine exclusivity
+to be guaranteed, so restart any still-waiting older launchers before using it.
+
 ## Leases and observation
 
 The launcher forwards INT, TERM, HUP and QUIT to the child process group and
@@ -109,8 +122,9 @@ that starts a worker can preserve the descriptor identified by
 Keep the state directory and slot files in place while the queue is in use.
 
 `--status` shows running and waiting labels, requesting PIDs, elapsed times,
-reservations, and directories. `--stats` summarizes completed wait/hold times
-and exit codes from `telemetry.jsonl`. A launcher killed before completion
+reservations, directories, and any exclusive job blocking admission. `--stats`
+summarizes completed wait/hold times and counts machine-exclusive completions
+and nonzero exits from `telemetry.jsonl`. A launcher killed before completion
 cannot write a completion event.
 
 ## Dashboard
