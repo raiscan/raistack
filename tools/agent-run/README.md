@@ -99,7 +99,9 @@ is optional. Example with lower caps and the default desktop reserves and aging:
 Limits are reread during admission. Publish config changes by replacing the file
 atomically. Short estimates get priority and smaller jobs can fill spare
 capacity. After five minutes a waiter gets arrival-order priority. If the
-oldest aged job cannot fit yet, the queue drains capacity for it.
+oldest aged job cannot fit yet, the queue lets running jobs drain. If the
+queue is idle and live resources still fall short, a job that fits can start.
+The aged job keeps priority when it fits.
 
 Exclusive waiters use the same estimate and aging order. When an exclusive
 waiter reaches the front, it keeps its turn and admission pauses while all
