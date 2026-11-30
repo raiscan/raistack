@@ -13,6 +13,11 @@ running out of VRAM. Add `--gpu-exclusive` when the job should have the GPU
 to itself. Use
 `agent-run --status` and `agent-run --stats` to inspect the queue. Keep the
 same `XDG_STATE_HOME` across cooperating agents and keep queued commands alive.
+
+Use `--exclusive` for benchmarks and timing measurements that need the
+machine to themselves. Keep ordinary builds and tests in the shared queue.
+Exclusivity includes the GPU. Set `--cores`, `--mem`, and `--est` as usual.
+
 For a read-only browser view across projects, start `agent-run --dashboard`
 and open `http://127.0.0.1:8767/` on the same machine. Use `--port N` if the
 default port is in use. Stop the dashboard with Ctrl-C.

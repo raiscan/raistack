@@ -90,6 +90,29 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(waiting["gpu_exclusive"])
         self.assertEqual(waiting["admission"], "GPU in use")
 
+    def test_snapshot_shows_machine_exclusive_drain(self):
+        self.record(self.state / "slot-0.lock", self.job("build", started=self.now - 4))
+        self.record(self.state / "waiting" / "bench.json", self.job("bench", exclusive=True))
+        self.record(self.state / "waiting" / "next.json", self.job("next", estimate=1))
+        (self.state / "exclusive-drain").symlink_to("bench")
+        with patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 24 * GIB, 1)):
+            bench, later = self.source()["waiting"]
+        self.assertTrue(bench["exclusive"])
+        self.assertEqual(bench["admission"], "Exclusive job bench draining")
+        self.assertEqual(later["admission"], "Exclusive job bench draining")
+
+    def test_snapshot_shows_running_and_completed_machine_exclusive_jobs(self):
+        self.record(self.state / "slot-0.lock", self.job("bench", started=self.now - 4, exclusive=True))
+        self.record(self.state / "waiting" / "build.json", self.job("build"))
+        self.record(self.state / "telemetry.jsonl",
+                    dict(time=100, label="previous", wait_seconds=2, hold_seconds=9,
+                         exit_code=0, exclusive=True), locked=False)
+        with patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 24 * GIB, 1)):
+            result = self.source()
+        self.assertTrue(result["running"][0]["exclusive"])
+        self.assertEqual(result["waiting"][0]["admission"], "Exclusive job bench running")
+        self.assertTrue(result["recent"][0]["exclusive"])
+
     def test_legacy_lease_and_telemetry_survive_partial_records(self):
         self.record(self.state / "slot-0.lock", self.job("legacy", started=self.now - 1))
         (self.state / "telemetry.jsonl").write_text(
