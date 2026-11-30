@@ -196,6 +196,31 @@ class DashboardTests(unittest.TestCase):
         stat_file.write_text("cpu 10 2 3 20 1 2 1 1 8 1\n")
         self.assertEqual(dashboard.cpu_times(proc), (19, 40))
 
+    def test_live_usage_measures_command_tree_and_inherited_holder(self):
+        from agent_run_usage import Process, TICKS_PER_SECOND
+
+        def process(pid, parent, session, ticks, rss, start=None):
+            return Process(pid, "worker", parent, session, start or pid, ticks * TICKS_PER_SECOND, 0, rss)
+
+        with patch("agent_run_dashboard.process_rows", return_value={
+                10: process(10, 1, 1, 4, 100),
+                11: process(11, 10, 11, 3, 30),
+                12: process(12, 11, 11, 5, 40),
+                13: process(13, 1, 11, 3, 50),
+                14: process(14, 12, 14, 1, 20),
+                15: process(15, 1, 1, 9, 200),
+        }):
+            processes = dashboard.Processes(self.root)
+        previous = {
+            11: process(11, 10, 11, 2, 30),
+            12: process(12, 11, 11, 2, 40),
+            13: process(13, 1, 11, 1, 50, start=100),
+        }
+        self.assertEqual(processes.live_usage(10, 10, {}, 2), dict(cpu_cores=None, rss=140))
+        self.assertEqual(processes.live_usage(10, 10, previous, 2), dict(cpu_cores=2, rss=140))
+        self.assertEqual(processes.live_usage(13, 10, previous, 2), dict(cpu_cores=2, rss=140))
+        self.assertIsNone(processes.live_usage(None, 10, previous, 2))
+
     def test_maven_adapter_reads_common_git_dir_and_lock_prefixed_records(self):
         repo = self.root / "example"
         repo.mkdir()

@@ -398,9 +398,16 @@
   }
   const lead = (cls, name, spin) => el("td", {class: "lead"}, el("div", {class: `state ${cls}`}, icon(name, spin ? "sm spin" : "sm")));
 
-  function running(jobs, empty) {
+  function liveUsage(job) {
+    const used = job.live_usage;
+    return el("div", {class: "usage-line", title: "CPU since the last refresh and current process-tree RSS"},
+      used ? `Live: ${ok(used.cpu_cores) ? num(used.cpu_cores) + " cores" : "CPU sampling"} · ${bytes(used.rss)} RSS`
+        : "Live usage unavailable");
+  }
+  function running(jobs, empty, showUsage = false) {
     return table([[""], ["Job"], ["Reserved", "hide-sm"], ["PID", "hide-sm"], ["Held"]],
-      jobs.map(job => el("tr", null, lead("run", "run", true), identity(job),
+      jobs.map(job => el("tr", null, lead("run", "run", true),
+        identity(job, undefined, showUsage ? liveUsage(job) : null),
         el("td", {class: "hide-sm"}, res(job)), el("td", {class: "num faint hide-sm"}, job.pid ?? "—"), progress(job))),
       empty, "check");
   }
@@ -584,7 +591,7 @@
       $("running-count").textContent = d.running.length;
       $("waiting-count").textContent = d.waiting.length;
       $("recent-count").textContent = d.recent.length;
-      $("running").replaceChildren(...running(d.running, "Nothing running."));
+      $("running").replaceChildren(...running(d.running, "Nothing running.", true));
       $("waiting").replaceChildren(...waiting(d.waiting, "Queue is clear."));
       lastRecent = d.recent;
       renderRecent();

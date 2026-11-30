@@ -190,6 +190,11 @@ measured jobs that exceeded each request. It uses up to 500 records from the
 latest 512 KiB of the completion log. Older records without usage still
 contribute to wait charts.
 
+Running agent-run jobs show CPU cores used since the previous refresh and
+current summed process-tree RSS alongside their reservations. CPU needs two
+samples, and short-lived workers can finish between samples. RSS may count
+shared pages more than once.
+
 New leases store a display command with the executable basename and
 recognized build operations. Other arguments are represented by an ellipsis
 so arbitrary argument values stay out of leases, telemetry, and the page.

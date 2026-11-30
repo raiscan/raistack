@@ -136,6 +136,31 @@ class Processes:
         except OSError:
             return None
 
+    def live_usage(self, holder, launcher, previous, interval):
+        process = self.rows.get(holder)
+        if process is None:
+            return None
+        if holder == launcher:
+            # agent-run puts its command in a new session. Skip the launcher.
+            sessions = {p.session for p in self.rows.values()
+                        if p.parent == holder and p.session == p.pid}
+        else:
+            # A command can still own the inherited lease after its launcher exits.
+            sessions = {process.session}
+        members = process_tree(self.rows, (p.pid for p in self.rows.values() if p.session in sessions))
+        if not members:
+            return None
+        ticks = []
+        rss = 0
+        for pid in members:
+            current = self.rows[pid]
+            rss += current.rss
+            old = previous.get(pid)
+            if old and old.start == current.start:
+                ticks.append(max(0, current.ticks - old.ticks))
+        cpu = sum(ticks) / self.hz / interval if ticks and interval > 0 else None
+        return dict(cpu_cores=cpu, rss=rss)
+
     def heavy(self, previous, interval, managed):
         # Propagate membership through child processes without reading argv or
         # the environment of unrelated jobs.
@@ -230,7 +255,7 @@ def live_records(paths, lock_view, warnings, *, prefix=b""):
             yield path, None, "unverified", None
 
 
-def agent_jobs(paths, locks, processes, warnings, now, *, running):
+def agent_jobs(paths, locks, processes, warnings, now, *, running, previous=None, interval=0):
     rows = []
     complete = True
     for path, record, liveness, holder in live_records(paths, locks, warnings):
@@ -263,6 +288,8 @@ def agent_jobs(paths, locks, processes, warnings, now, *, running):
             wait_seconds=elapsed(started if running else now, queued), held_seconds=held,
             remaining_seconds=max(0, estimate - held) if running else None,
         ))
+        if running and liveness == "active":
+            rows[-1]["live_usage"] = processes.live_usage(holder, record.get("pid"), previous or {}, interval)
     return rows, complete
 
 
@@ -479,7 +506,8 @@ class Snapshot:
         processes = Processes(self.proc)
         locks = LockView(self.proc, processes, warnings)
         running, complete_running = agent_jobs(
-            (self.state / f"slot-{i}.lock" for i in range(SLOTS)), locks, processes, warnings, now, running=True)
+            (self.state / f"slot-{i}.lock" for i in range(SLOTS)), locks, processes, warnings, now,
+            running=True, previous=self.previous, interval=now - self.sampled)
         waiting, complete_waiting = agent_jobs(
             sorted((self.state / "waiting").glob("*.json")), locks, processes, warnings, now, running=False)
         try:
