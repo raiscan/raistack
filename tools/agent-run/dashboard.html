@@ -142,6 +142,26 @@
   .repo { margin-bottom: 12px }
   .repo h3 { display: flex; align-items: center; gap: 6px; margin: 0 2px 7px; font-size: 12px; font-weight: 600; color: var(--muted) }
 
+  .tabs, .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px }
+  .tabs button, .filters select { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: var(--panel); color: var(--ink) }
+  .tabs button { cursor: pointer }
+  .tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650 }
+  .usage-line { margin-top: 5px; color: var(--muted); font-size: 11.5px }
+  .usage-line .chip { margin-right: 5px }
+  .usage-line code { color: var(--ink); overflow-wrap: anywhere }
+  .chart { padding: 14px 16px; min-width: 0 }
+  .chart h3 { margin: 0 0 6px; font-size: 13px }
+  .chart p { margin: 0 0 10px; color: var(--muted) }
+  .chart .mini { height: 7px }
+  .chart .mini b { background: var(--accent); opacity: 1 }
+  .chart .mini b.over { background: var(--red) }
+  .chart-row { display: grid; grid-template-columns: 6em 1fr minmax(5em, auto); align-items: center; gap: 9px; margin: 8px 0 }
+  .heatmap { overflow-x: auto; margin-top: 12px }
+  .heatmap table { min-width: 530px; border-spacing: 3px; border-collapse: separate; text-align: center }
+  .heatmap td, .heatmap th { padding: 0; border: 0; font-size: 10px; color: var(--muted); background: transparent }
+  .heatmap td { width: 3.8%; height: 17px; border-radius: 3px; background: var(--track) }
+  .heatmap td[data-sampled] { background: color-mix(in srgb, var(--accent) var(--intensity), var(--accent-soft)) }
+
   @media (max-width: 900px) {
     .overview { grid-template-columns: 1fr 1fr }
     .stat:nth-child(3) { border-left: 0 } .stat:nth-child(-n+2) { border-bottom: 1px solid var(--line-2) }
@@ -194,6 +214,11 @@
 <main>
   <div class="warnings" id="warnings" role="alert" hidden><svg class="i"><use href="#i-alert"/></svg><ul id="warning-list"></ul></div>
 
+  <nav class="tabs" aria-label="Dashboard view">
+    <button id="queue-tab" type="button" aria-pressed="true" aria-controls="queue-view">Queue</button>
+    <button id="analytics-tab" type="button" aria-pressed="false" aria-controls="analytics-view">Analytics</button>
+  </nav>
+  <div id="queue-view">
   <div class="card overview">
     <div class="stat">
       <div class="label"><svg class="i sm"><use href="#i-cpu"/></svg>CPU</div>
@@ -248,6 +273,19 @@
     <div class="head"><svg class="i"><use href="#i-proc"/></svg><h2>Outside agent-run</h2><span class="hint">CPU: 100% is one core</span></div>
     <div class="split" id="unmanaged"></div>
   </section>
+  </div>
+  <section id="analytics-view" aria-label="Queue analytics" hidden>
+    <div class="filters">
+      <label>Range <select id="history-range"><option value="24">Last 24 hours</option><option value="168">Last 7 days</option><option value="0">All loaded history</option></select></label>
+      <label>Job <select id="history-label"><option value="">All labels</option></select></label>
+      <span class="muted" id="history-count"></span>
+    </div>
+    <div class="split">
+      <article class="card chart"><h3>Queue wait percentiles</h3><p>Wait from submission to admission.</p><div id="wait-chart"></div></article>
+      <article class="card chart"><h3>Requests exceeded</h3><p>Share of measured runs that exceeded each request.</p><div id="accuracy-chart"></div></article>
+    </div>
+    <article class="card chart heatmap"><h3>When jobs waited longest</h3><p>Mean queue wait by completion day and hour, UTC. Grey cells have no samples.</p><div id="wait-heatmap"></div></article>
+  </section>
 </main>
 
 <script>
@@ -267,8 +305,9 @@
     return h ? `${h}h ${String(m % 60).padStart(2, "0")}m` : m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
   };
   const ago = t => ok(t) ? `${dur(Date.now() / 1000 - t)} ago` : "—";
+  const sampleDuration = seconds => ok(seconds) && seconds < 60 ? `${num(seconds)}s` : dur(seconds);
   const RECENT_ROWS = 8;
-  let showAllRecent = false, lastRecent = [];
+  let showAllRecent = false, lastRecent = [], history = [];
   const AGENT = /^(claude|codex|opencode|gemini|aider|cursor|goose|amp)/i;
   const PLUMBING = /^(systemd|init|bash|zsh|sh|fish|dash|sudo|env|python3?|node|t3code)$/;
 
@@ -393,11 +432,93 @@
         const good = job.exit_code === 0;
         return el("tr", null, lead(good ? "ok" : "fail", good ? "check" : "x"),
           el("td", {class: "grow"}, el("div", {class: "title"}, job.label || "Job", exclusiveBadge(job), good ? null : el("span", {class: "chip red"}, `exit ${job.exit_code}`)),
-            el("div", {class: "sub"}, shortPath(job.cwd))),
-          el("td", {class: "num r hide-sm"}, dur(job.wait_seconds)), el("td", {class: "num r"}, dur(job.hold_seconds)),
+            el("div", {class: "sub"}, shortPath(job.cwd)), completionUsage(job)),
+          el("td", {class: "num r hide-sm"}, dur(job.wait_seconds)),
+          el("td", {class: "num r"}, sampleDuration(job.usage?.wall_seconds ?? job.hold_seconds)),
           el("td", {class: "num r faint", title: ok(job.time) ? new Date(job.time * 1000).toLocaleString() : null}, ago(job.time)));
       }), "No completions recorded yet.", "history");
   }
+  function completionUsage(job) {
+    const used = job.usage, req = job.requested;
+    if (!used) return el("div", {class: "usage-line"}, "Usage unavailable");
+    const vram = ok(used.peak_vram) ? ` · ${bytes(used.peak_vram)} / ${bytes(req.vram)} VRAM`
+      : req.vram > 0 ? ` · VRAM unmeasured / ${bytes(req.vram)} requested` : "";
+    return [
+      el("div", {class: "usage-line"},
+        `Used / requested · ${num(used.peak_cores)} / ${num(req.cores)} cores (${num(used.avg_cores)} avg) · ${bytes(used.peak_rss)} RSS / ${bytes(req.mem)}${vram} · ${sampleDuration(used.wall_seconds)} / ${dur(req.estimate)}`),
+      el("div", {class: "usage-line"},
+        job.overused.length ? el("span", {class: "chip red"}, `Over-used ${job.overused.join(", ")}`) : null,
+        job.overasked.length ? el("span", {class: "chip quiet"}, `Over-asked ${job.overasked.join(", ")}`) : null),
+      el("div", {class: "usage-line"}, "Suggested for this run ", el("code", {class: "mono"}, job.suggested_flags))
+    ];
+  }
+
+  function chartRow(label, fraction, value, over = false) {
+    return el("div", {class: "chart-row"}, label, el("div", {class: "mini", "aria-hidden": "true"},
+      el("b", {class: over ? "over" : "", style: `width:${fraction * 100}%`})), el("span", {class: "num r"}, value));
+  }
+  function renderAnalytics() {
+    const select = $("history-label"), selected = select.value;
+    const labels = [...new Set(history.map(job => job.label).filter(Boolean))].sort();
+    if (JSON.stringify(labels) !== JSON.stringify([...select.options].slice(1).map(option => option.value))) {
+      select.replaceChildren(el("option", {value: ""}, "All labels"),
+        ...labels.map(label => el("option", {value: label}, label)));
+      select.value = labels.includes(selected) ? selected : "";
+    }
+    const hours = Number($("history-range").value);
+    const since = hours ? Date.now() / 1000 - hours * 3600 : 0;
+    const rows = history.filter(job => job.time >= since && (!select.value || job.label === select.value));
+    const measured = rows.filter(job => job.usage);
+    $("history-count").textContent = `${rows.length} completions · ${measured.length} measured`;
+    const waits = rows.map(job => job.wait_seconds).sort((a, b) => a - b);
+    const empty = () => el("div", {class: "empty"}, "No samples in this selection.");
+    $("wait-chart").replaceChildren(...(waits.length ? [.5, .9, .95].map(q => {
+      const value = waits[Math.ceil(waits.length * q) - 1];
+      return chartRow(`p${Math.round(q * 100)}`, value / (waits.at(-1) || 1), sampleDuration(value));
+    }) : [empty()]));
+    $("accuracy-chart").replaceChildren(...(measured.length ? [
+      ["CPU", "cores", measured], ["Memory", "memory", measured], ["Runtime", "time", measured],
+      ["VRAM", "VRAM", measured.filter(job => ok(job.usage.peak_vram))]
+    ].map(([label, key, jobs]) => {
+      const count = jobs.filter(job => job.overused.includes(key)).length;
+      return chartRow(label, jobs.length ? count / jobs.length : 0, jobs.length ? `${count} / ${jobs.length}` : "—", true);
+    }) : [empty()]));
+    $("wait-heatmap").replaceChildren(rows.length ? waitHeatmap(rows) : empty());
+  }
+  function waitHeatmap(rows) {
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const bins = Array.from({length: 168}, () => ({sum: 0, count: 0}));
+    for (const job of rows) {
+      const finished = new Date(job.time * 1000);
+      const bin = bins[finished.getUTCDay() * 24 + finished.getUTCHours()];
+      bin.sum += job.wait_seconds;
+      bin.count++;
+    }
+    const max = Math.max(1, ...bins.map(bin => bin.count ? bin.sum / bin.count : 0));
+    const headers = Array.from({length: 24}, (_, hour) =>
+      el("th", {scope: "col", "aria-label": `${hour}:00 UTC`}, hour % 3 ? "" : String(hour)));
+    const body = days.map((day, i) => el("tr", null, el("th", {scope: "row"}, day),
+      bins.slice(i * 24, (i + 1) * 24).map((bin, hour) => {
+        const mean = bin.count ? bin.sum / bin.count : 0;
+        const title = `${day} ${hour}:00 UTC · ${bin.count ? sampleDuration(mean) + " mean wait · " + bin.count + " runs" : "No samples"}`;
+        return el("td", {title, "aria-label": title, "data-sampled": bin.count ? "" : null,
+          style: `--intensity:${Math.round(mean / max * 100)}%`});
+      })));
+    return el("table", {"aria-label": "Mean queue wait by completion time"},
+      el("thead", null, el("tr", null, el("th", null), headers)), el("tbody", null, body));
+  }
+  function setAnalytics(active) {
+    $("queue-view").hidden = active;
+    $("analytics-view").hidden = !active;
+    $("queue-tab").setAttribute("aria-pressed", String(!active));
+    $("analytics-tab").setAttribute("aria-pressed", String(active));
+    if (active) renderAnalytics();
+  }
+  $("queue-tab").addEventListener("click", () => setAnalytics(false));
+  $("analytics-tab").addEventListener("click", () => setAnalytics(true));
+  $("history-range").addEventListener("change", renderAnalytics);
+  $("history-label").addEventListener("change", renderAnalytics);
+
   function renderRecent() {
     const more = $("recent-more");
     more.hidden = lastRecent.length <= RECENT_ROWS;
@@ -467,6 +588,8 @@
       $("waiting").replaceChildren(...waiting(d.waiting, "Queue is clear."));
       lastRecent = d.recent;
       renderRecent();
+      history = d.history || [];
+      if (!$("analytics-view").hidden) renderAnalytics();
       $("unmanaged").replaceChildren(
         processes("By CPU", "cpu", d.unmanaged.cpu, p => p.cpu_percent || 0,
           d.unmanaged.cpu_sampled ? "No CPU activity measured." : "Waiting for the next CPU sample."),

@@ -171,7 +171,7 @@ are available only on IPv4 loopback.
 The page refreshes every two seconds. It shows the configured budget,
 desktop reserves, busy CPU cores, Linux load and available memory, active reservations,
 running leases with process ancestry, waiters with observed admission
-reasons, recent completion timings, and processes outside agent-run ranked
+reasons, recent completion timings and measured usage, and processes outside agent-run ranked
 by sampled CPU and resident memory. Consecutive waiters with the same
 label, command, directory, reservation and admission reason are folded
 into one row with a count. A job's launching agent is the first
@@ -181,6 +181,14 @@ samples, with 100% equal to one logical core. The queue view is a lock-free
 snapshot, so entries and reasons can change between refreshes. The dashboard
 reads existing files and Linux counters without creating state, taking queue
 locks, or removing stale records.
+
+Recent completions compare measured CPU, RSS, runtime, and available VRAM
+with the requests and show suggested flags for each measured run. The
+Analytics tab filters by time range and job label, with queue wait
+percentiles, a UTC heatmap of mean wait by completion time, and counts of
+measured jobs that exceeded each request. It uses up to 500 records from the
+latest 512 KiB of the completion log. Older records without usage still
+contribute to wait charts.
 
 New leases store a display command with the executable basename and
 recognized build operations. Other arguments are represented by an ellipsis

@@ -122,6 +122,29 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(result["running"][0]["command"])
         event, = result["recent"]
         self.assertEqual((event["wait_seconds"], event["hold_seconds"]), (2.5, 9))
+        self.assertNotIn("usage", event)
+        self.assertEqual(result["history"], [event])
+
+    def test_completion_history_includes_usage_and_cli_suggestions(self):
+        legacy = dict(time=100, label="old", wait_seconds=2.5, hold_seconds=9, exit_code=0)
+        modern = dict(time=200, label="bench", wait_seconds=3, hold_seconds=10, exit_code=0,
+                      cores=1, mem=256 << 20, estimate=30, vram=123 << 10,
+                      usage=dict(wall_seconds=10, peak_cores=2.2, avg_cores=1.5,
+                                 peak_rss=80 << 20, peak_vram=None))
+        invalid = dict(modern, time=150, usage={"wall_seconds": "invalid"})
+        log = self.state / "telemetry.jsonl"
+        log.write_text("".join(json.dumps(event) + "\n" for event in [legacy] * 25 + [invalid, modern]))
+
+        result = self.source()
+        self.assertEqual(len(result["history"]), 27)
+        self.assertEqual(result["recent"], result["history"][:20])
+        job, partial = result["history"][:2]
+        self.assertEqual(job["usage"], modern["usage"])
+        self.assertEqual(job["requested"]["vram"], 123 << 10)
+        self.assertEqual(job["overused"], ["cores"])
+        self.assertEqual(job["overasked"], ["memory", "time"])
+        self.assertEqual(job["suggested_flags"], "--cores 3 --mem 128M --est 12s --vram 123K")
+        self.assertNotIn("usage", partial)
 
     def test_dashboard_reads_readonly_copy_and_leaves_absent_state_absent(self):
         self.record(self.state / "slot-0.lock", self.job("unlocked", started=self.now), locked=False)
