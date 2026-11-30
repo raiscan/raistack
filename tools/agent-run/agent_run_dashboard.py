@@ -13,14 +13,16 @@ import time
 
 from agent_run import (SLOTS, budget_for, configured_gpu, display_command, exclusive_claim,
                        exclusive_turn, exclusive_wait_reason, gpu_conflict, headroom,
-                       host_resources, ordered_waiters, select)
-from agent_run_usage import TICKS_PER_SECOND, process_rows, process_tree
+                       host_resources, ordered_waiters, request_flags, select)
+from agent_run_usage import TICKS_PER_SECOND, accuracy, process_rows, process_tree, recommend
 
 DEFAULT_PORT = 8767
 REFRESH_SECONDS = 2
 RECORD_BYTES = 64 * 1024
 MAVEN_AGING_SECONDS = 300
 MAVEN_REPORT_SECONDS = 15
+HISTORY_BYTES = 512 * 1024
+HISTORY_ROWS = 500
 MAVEN_REASONS = frozenset({
     "memory", "cpu", "slots", "exclusive", "worktree", "priority", "draining", "ready", "unknown",
 })
@@ -306,15 +308,31 @@ def admission_reasons(waiting, running, budget, now, complete):
         job.update(position=position, admission=reason)
 
 
-def recent_jobs(state, warnings):
+def completion_usage(event):
+    measured = event.get("usage")
+    if not isinstance(measured, dict):
+        return {}
+    usage = {key: number(measured.get(key)) for key in
+             ("wall_seconds", "avg_cores", "peak_cores", "peak_rss", "peak_vram")}
+    requested = {key: number(event.get(key), minimum=1) for key in ("cores", "mem", "estimate")}
+    requested["vram"] = number(event.get("vram", 0))
+    required = (usage["wall_seconds"], usage["avg_cores"], usage["peak_cores"], usage["peak_rss"])
+    if None in required or any(type(value) is not int for value in requested.values()):
+        return {}
+    overused, overasked = accuracy(dict(requested, usage=usage))
+    return dict(usage=usage, requested=requested, overused=overused, overasked=overasked,
+                suggested_flags=request_flags(recommend(usage, requested["vram"])))
+
+
+def completion_history(state, warnings):
     try:
-        data, _ = read_file(state / "telemetry.jsonl", limit=128 * 1024, tail=True)
+        data, _ = read_file(state / "telemetry.jsonl", limit=HISTORY_BYTES, tail=True)
     except FileNotFoundError:
         return []
     except (OSError, ValueError):
         warnings.append("Recent completions could not be read.")
         return []
-    recent = []
+    history = []
     for line in reversed(data.splitlines()):
         try:
             event = object_record(line)
@@ -326,12 +344,12 @@ def recent_jobs(state, warnings):
         code = event.get("exit_code")
         if None in (waited, held, when) or when > 8.64e12 or type(code) is not int:
             continue
-        recent.append(dict(time=when, label=text(event.get("label")), cwd=text(event.get("cwd")),
-                           wait_seconds=waited, hold_seconds=held, exit_code=code,
-                           exclusive=event.get("exclusive") is True))
-        if len(recent) == 20:
+        history.append(dict(time=when, label=text(event.get("label")), cwd=text(event.get("cwd")),
+                            wait_seconds=waited, hold_seconds=held, exit_code=code,
+                            exclusive=event.get("exclusive") is True, **completion_usage(event)))
+        if len(history) == HISTORY_ROWS:
             break
-    return recent
+    return history
 
 
 def git_common_dir(repo):
@@ -478,9 +496,10 @@ class Snapshot:
         managed = {job["owner_chain"][0]["pid"] for job in running + waiting if job["owner_chain"]}
         heavy = processes.heavy(self.previous, now - self.sampled, managed)
         self.previous = processes.rows
+        history = completion_history(self.state, warnings)
         return dict(
             captured_at=wall_time, refresh_seconds=REFRESH_SECONDS, machine=machine,
-            running=running, waiting=waiting, recent=recent_jobs(self.state, warnings),
+            running=running, waiting=waiting, recent=history[:20], history=history,
             unmanaged=heavy, maven=read_maven(config, locks, warnings, now, wall_time),
             warnings=list(dict.fromkeys(warnings)),
         )
