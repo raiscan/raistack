@@ -18,6 +18,10 @@ Use `--exclusive` for benchmarks and timing measurements that need the
 machine to themselves. Keep ordinary builds and tests in the shared queue.
 Exclusivity includes the GPU. Set `--cores`, `--mem`, and `--est` as usual.
 
+Read the usage feedback on stderr after each run. For a repeat job, check
+`agent-run --suggest --label "…"` first. Use the measured figures to size
+your next request and include them in the task status or brief for later runs.
+
 For a read-only browser view across projects, start `agent-run --dashboard`
 and open `http://127.0.0.1:8767/` on the same machine. Use `--port N` if the
 default port is in use. Stop the dashboard with Ctrl-C.

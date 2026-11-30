@@ -1,5 +1,6 @@
 """A shared Linux admission queue for cooperative batch jobs."""
 import argparse
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
@@ -13,9 +14,12 @@ import sys
 import tempfile
 import time
 
+from agent_run_usage import UsageSampler, accuracy, recommend
+
 GIB = 1 << 30
 SLOTS = 64
 POLL_SECONDS = .25
+SUGGEST_RUNS = 5
 LEASE_ENV = "AGENT_RUN_LEASE_FD"
 EXCLUSIVE_DRAIN = "exclusive-drain"
 FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
@@ -54,6 +58,45 @@ def job_resources(job):
     if job.get("exclusive"):
         return text + " / exclusive machine"
     return text + " / exclusive GPU" if job.get("gpu_exclusive") else text
+
+
+def display_duration(seconds):
+    if seconds < 60:
+        return f"{seconds:.2f}".rstrip("0").rstrip(".") + "s"
+    minutes, rest = divmod(round(seconds), 60)
+    return f"{minutes}m" + (f"{rest:02d}s" if rest else "")
+
+
+def request_flags(request):
+    def size(amount):
+        for unit, step in (("G", GIB), ("M", 1 << 20), ("K", 1 << 10)):
+            if amount % step == 0:
+                return f"{amount // step}{unit}"
+        return str(amount)
+
+    flags = (f"--cores {request['cores']} --mem {size(request['mem'])} "
+             f"--est {display_duration(request['estimate'])}")
+    if "vram" in request:
+        flags += f" --vram {size(request['vram'])}"
+    return flags
+
+
+def feedback(job):
+    used = job["usage"]
+    vram = "" if used["peak_vram"] is None else f", peak {display_memory(used['peak_vram'])} VRAM"
+    if used["peak_vram"] is None and uses_gpu(job):
+        vram = ", VRAM unmeasured"
+    overused, overasked = accuracy(job)
+    notes = []
+    if overused:
+        notes.append("OVER-USED " + ", ".join(overused))
+    if overasked:
+        notes.append("over-asked " + ", ".join(overasked))
+    assessment = ("; ".join(notes) + ". ") if notes else ""
+    return (f"agent-run: requested {job_resources(job)} / {display_duration(job['estimate'])}; "
+            f"used peak {used['peak_cores']:.1f} cores (avg {used['avg_cores']:.1f}), "
+            f"peak {display_memory(used['peak_rss'])} RSS{vram}, ran {display_duration(used['wall_seconds'])}. "
+            f"{assessment}Next time: {request_flags(recommend(used, job['vram']))}")
 
 
 def uses_gpu(job):
@@ -369,6 +412,8 @@ class Queue:
                         if not acquire(lease):
                             raise RuntimeError("Slot unexpectedly changed under the admission gate")
                         job["started"] = now
+                        if uses_gpu(job):
+                            job["gpu"] = budget.gpu
                         write_record(lease, job)
                         path.unlink()
                         if next_claim == selected:
@@ -439,9 +484,7 @@ class Queue:
                     log.write(b"\n")  # Isolate a previous interrupted write.
             log.write((json.dumps(event) + "\n").encode("ascii"))
 
-    def stats(self):
-        count = failures = exclusive = 0
-        totals, maxima = [0., 0.], [0., 0.]
+    def events(self):
         try:
             with (self.root / "telemetry.jsonl").open() as log:
                 for line in log:
@@ -449,18 +492,54 @@ class Queue:
                         event = json.loads(line)
                     except json.JSONDecodeError:
                         continue  # A killed writer can leave a partial record.
-                    count += 1
-                    failures += event["exit_code"] != 0
-                    exclusive += event.get("exclusive") is True
-                    for i, name in enumerate(("wait_seconds", "hold_seconds")):
-                        totals[i] += event[name]
-                        maxima[i] = max(maxima[i], event[name])
+                    if isinstance(event, dict):
+                        yield event
         except FileNotFoundError:
             pass
+
+    def stats(self):
+        count = failures = exclusive = 0
+        totals, maxima = [0., 0.], [0., 0.]
+        labels = defaultdict(lambda: [0, 0, 0])
+        for event in self.events():
+            count += 1
+            failures += event["exit_code"] != 0
+            exclusive += event.get("exclusive") is True
+            for i, name in enumerate(("wait_seconds", "hold_seconds")):
+                totals[i] += event[name]
+                maxima[i] = max(maxima[i], event[name])
+            if event.get("usage"):
+                overused, overasked = accuracy(event)
+                counts = labels[event["label"]]
+                counts[0] += 1
+                counts[1] += bool(overused)
+                counts[2] += bool(overasked)
         print(f"{count} completed, {failures} nonzero exits, {exclusive} machine-exclusive")
         if count:
             for label, total, maximum in zip(("wait", "hold"), totals, maxima):
                 print(f"{label}: mean {total / count:.2f}s, max {maximum:.2f}s")
+        for label, (measured, overused, overasked) in sorted(labels.items()):
+            label = json.dumps(label)[1:-1]
+            print(f"{label}: {measured} measured, {overused} over-used, {overasked} over-asked")
+
+    def suggest(self, label, shape):
+        recent = defaultdict(lambda: deque(maxlen=SUGGEST_RUNS))
+        for event in self.events():
+            if event.get("label") != label or event["exit_code"] != 0 or not event.get("usage"):
+                continue
+            command = event["command"]
+            if shape is None or command == shape:
+                latest = command
+                recent[command].append(recommend(event["usage"], event.get("vram", 0)))
+        if not recent:
+            print(f"agent-run: No measured successful runs for {json.dumps(label)}", file=sys.stderr)
+            return 1
+        request = {}
+        for run in recent[latest]:
+            for key, value in run.items():
+                request[key] = max(value, request.get(key, 0))
+        print(request_flags(request))
+        return 0
 
 
 class Signals:
@@ -489,30 +568,37 @@ class Signals:
         else:
             self.forward(signum)
 
-    def run(self, command, lease, java_cores):
+    def run(self, command, lease, java_cores, gpu):
         if self.pending:
-            return 128 + self.pending
+            return 128 + self.pending, None
 
         environment = dict(os.environ, **{LEASE_ENV: str(lease)})
         if java_cores is not None:
             options = environment.get("JAVA_TOOL_OPTIONS", "")
             environment["JAVA_TOOL_OPTIONS"] = f"{options} -XX:ActiveProcessorCount={java_cores}".strip()
+        started = time.monotonic()
         try:
             self.child = subprocess.Popen(command, env=environment, pass_fds=(lease,),
                                           start_new_session=True)
         except FileNotFoundError as error:
             print(f"agent-run: {error}", file=sys.stderr)
-            return 127
+            return 127, None
         except PermissionError as error:
             print(f"agent-run: {error}", file=sys.stderr)
-            return 126
+            return 126, None
 
         # A signal received while Popen was creating the group is still pending.
         if self.pending:
             self.forward(self.pending)
-        code = self.child.wait()
-        self.child = None
-        return 128 - code if code < 0 else code
+        sampler = UsageSampler(self.child.pid, started, gpu)
+        try:
+            _, status, rusage = os.wait4(self.child.pid, 0)
+            ended = time.monotonic()
+            code = self.child.returncode = os.waitstatus_to_exitcode(status)
+        finally:
+            self.child = None
+            sampler.stop()
+        return (128 - code if code < 0 else code), sampler.usage(ended, rusage)
 
 
 def defaults(command):
@@ -595,10 +681,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, usage=(
         "%(prog)s [--mem 4G] [--cores 4] [--vram 8G] [--gpu-exclusive] [--exclusive] "
         "[--est 10m] [--label LABEL] [--java-cores] -- COMMAND ...\n"
+        "       %(prog)s --suggest --label LABEL [-- COMMAND ...]\n"
         "       %(prog)s --status | --stats | --dashboard [--port N] | --update"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="show running and waiting jobs")
     mode.add_argument("--stats", action="store_true", help="summarize completed-job telemetry")
+    mode.add_argument("--suggest", action="store_true", help="recommend reservations from recent runs")
     mode.add_argument("--dashboard", action="store_true", help="serve the local read-only dashboard")
     mode.add_argument("--update", action="store_true", help="fast-forward this installation's Git checkout")
     parser.add_argument("--port", type=int, help="dashboard port (default: 8767)")
@@ -615,11 +703,15 @@ def main(argv=None):
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
     command = argv[split + 1:]
-    observation = args.status or args.stats or args.dashboard or args.update
+    observation = args.status or args.stats or args.dashboard or args.update or args.suggest
     if args.port is not None and (not args.dashboard or not 0 <= args.port <= 65535):
         parser.error("--port requires --dashboard and must be between 0 and 65535")
-    if observation and (split < len(argv) or args.java_cores or args.gpu_exclusive or args.exclusive or any(
-            value is not None for value in (args.mem, args.cores, args.vram, args.est, args.label))):
+    reservations = (args.java_cores or args.gpu_exclusive or args.exclusive or any(
+        value is not None for value in (args.mem, args.cores, args.vram, args.est)))
+    if args.suggest:
+        if not args.label or reservations or (split < len(argv) and not command):
+            parser.error("--suggest requires --label and accepts an optional command shape after --")
+    elif observation and (split < len(argv) or reservations or args.label is not None):
         parser.error("--status, --stats, --dashboard and --update do not take a command or resource options")
     if not observation and not command:
         parser.error("supply a command after --")
@@ -634,6 +726,8 @@ def main(argv=None):
             serve(state, DEFAULT_PORT if args.port is None else args.port)
             return 0
         queue = Queue(state)
+        if args.suggest:
+            return queue.suggest(args.label, display_command(command))
         if observation:
             queue.status() if args.status else queue.stats()
             return 0
@@ -650,12 +744,20 @@ def main(argv=None):
         with Signals().installed() as signals:
             try:
                 with queue.admission(job, signals) as lease:
-                    code = signals.run(command, lease, cores if args.java_cores else None)
+                    code, used = signals.run(command, lease, cores if args.java_cores else None,
+                                             job.get("gpu"))
+                    if used is not None:
+                        job["usage"] = used
                     try:
                         queue.record(job, code)
                     except OSError as error:
                         print(f"agent-run: could not record telemetry: {error}", file=sys.stderr)
-                    return code
+                if used is not None:
+                    try:
+                        print(feedback(job), file=sys.stderr, flush=True)
+                    except OSError:
+                        pass  # Feedback is advisory and the command has already exited.
+                return code
             except InterruptedError:
                 if signals.pending:
                     return 128 + signals.pending

@@ -1,6 +1,6 @@
 """Read-only Linux snapshots for the local agent-run dashboard."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -14,6 +14,7 @@ import time
 from agent_run import (SLOTS, budget_for, configured_gpu, display_command, exclusive_claim,
                        exclusive_turn, exclusive_wait_reason, gpu_conflict, headroom,
                        host_resources, ordered_waiters, select)
+from agent_run_usage import TICKS_PER_SECOND, process_rows, process_tree
 
 DEFAULT_PORT = 8767
 REFRESH_SECONDS = 2
@@ -94,42 +95,18 @@ def cpu_times(proc):
         return None
 
 
-@dataclass(frozen=True)
-class Process:
-    pid: int
-    name: str
-    parent: int
-    start: int
-    ticks: int
-    rss: int
-
-
 class Processes:
     def __init__(self, proc):
         self.root = proc
-        self.rows = {}
-        self.hz = os.sysconf("SC_CLK_TCK")
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        for path in proc.iterdir():
-            if not path.name.isascii() or not path.name.isdecimal():
-                continue
-            try:
-                name, _, fields = (path / "stat").read_text(errors="replace").rpartition(")")
-                fields = fields.split()
-                pid = int(path.name)
-                self.rows[pid] = Process(
-                    pid, text(name.partition("(")[2]), int(fields[1]), int(fields[19]),
-                    int(fields[11]) + int(fields[12]), max(0, int(fields[21])) * page_size,
-                )
-            except (OSError, ValueError, IndexError):
-                continue
+        self.rows = process_rows(proc)
+        self.hz = TICKS_PER_SECOND
 
     def chain(self, pid):
         chain = []
         seen = set()
         while pid in self.rows and pid not in seen:
             process = self.rows[pid]
-            chain.append(dict(pid=pid, name=process.name))
+            chain.append(dict(pid=pid, name=text(process.name)))
             seen.add(pid)
             pid = process.parent
         return chain
@@ -160,16 +137,7 @@ class Processes:
     def heavy(self, previous, interval, managed):
         # Propagate membership through child processes without reading argv or
         # the environment of unrelated jobs.
-        children = {}
-        for process in self.rows.values():
-            children.setdefault(process.parent, []).append(process.pid)
-        excluded = set(managed)
-        pending = list(managed)
-        while pending:
-            for child in children.get(pending.pop(), ()):
-                if child not in excluded:
-                    excluded.add(child)
-                    pending.append(child)
+        excluded = process_tree(self.rows, managed)
         rows = []
         for pid, process in self.rows.items():
             if pid in excluded or pid == os.getpid() or not process.rss:
@@ -178,7 +146,7 @@ class Processes:
             cpu = None
             if old and old.start == process.start and interval > 0:
                 cpu = max(0, (process.ticks - old.ticks) / self.hz / interval * 100)
-            rows.append(dict(pid=pid, name=process.name, rss=process.rss, cpu_percent=cpu))
+            rows.append(dict(pid=pid, name=text(process.name), rss=process.rss, cpu_percent=cpu))
         return dict(
             cpu=sorted((row for row in rows if row["cpu_percent"]),
                        key=lambda row: (-row["cpu_percent"], row["pid"]))[:8],

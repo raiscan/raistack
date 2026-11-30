@@ -11,6 +11,7 @@ agent-run --vram 10G --cores 2 --mem 4G --label "Whisper" -- python transcribe.p
 agent-run --exclusive --cores 2 --mem 2G --est 1m --label "Frame timing" -- ./measure
 agent-run --status
 agent-run --stats
+agent-run --suggest --label "Build"
 agent-run --dashboard
 agent-run --update
 ```
@@ -126,6 +127,38 @@ reservations, directories, and any exclusive job blocking admission. `--stats`
 summarizes completed wait/hold times and counts machine-exclusive completions
 and nonzero exits from `telemetry.jsonl`. A launcher killed before completion
 cannot write a completion event.
+
+## Usage feedback
+
+Read the stderr feedback after each run. Use `--suggest --label "Build"`
+before a repeat job, carry the measured figures into its next request, and note
+them in the task status or brief. Add `-- make test` to select a specific command
+shape for that label. Otherwise lookup uses the most recent successful shape.
+Shapes use the same sanitized command display as the dashboard. Use distinct
+labels for commands that share a display but have different resource needs.
+Suggestions are advisory and never applied automatically.
+
+Wall time covers the foreground command. Average cores are kernel-reported CPU
+time divided by wall time, including descendants their parents waited for. The
+runner samples the process tree every 0.5 seconds for CPU and summed RSS peaks.
+The average is a floor for peak cores, and the kernel's largest single-process
+RSS is a floor for peak RSS. RSS can count shared pages more than once. Short
+forks and spikes between samples can escape the sampled peaks, and detached,
+unobserved children and background work after command exit may be missed.
+For GPU reservations or exclusivity flags, per-client DRM fdinfo provides peak
+resident VRAM on the queue's configured GPU where the driver exposes it.
+Shared DRM descriptors count once. Suggestions retain the original VRAM
+reservation when there is no positive VRAM measurement.
+
+`--suggest` takes the largest measurements per resource from the last five
+successful runs for the selected label and shape. CPU rounds up from the
+reported tenth of a core to a whole core, with a minimum of one. RSS and
+measured VRAM get 15% headroom rounded up to 64 MiB. Wall time gets 20% headroom
+rounded up to a second below a minute, or to the next minute otherwise.
+The feedback flags measured over-use first. `--stats` counts runs per label that
+exceeded any reservation, and runs that asked for more than the suggested
+reservation on any resource. Older records still count in the completion
+totals.
 
 ## Dashboard
 
