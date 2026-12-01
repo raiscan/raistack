@@ -12,14 +12,26 @@ ROOT = Path(__file__).resolve().parent
 # Stub only the live host counters so these jobs can test admission even during
 # an unrelated build. All processes use the real CLI, state files and flock.
 ENTRY = """
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv.pop(1))
 import agent_run
+import agent_run_cpu
 agent_run.host_resources = lambda: json.loads(
     (Path(os.environ['XDG_STATE_HOME']) / 'host.json').read_text())
 gpu = Path(os.environ['XDG_STATE_HOME']) / 'gpu.json'
 agent_run.gpu_resources = lambda selector=None: json.loads(gpu.read_text()) if gpu.exists() else None
+cpu = Path(os.environ['XDG_STATE_HOME']) / 'cpu.json'
+def cpu_anchor():
+    if not cpu.exists():
+        return None
+    epoch, change_at = json.loads(cpu.read_text())
+    now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    total = round(max(0, now - epoch) * 3200)
+    busy = round(max(0, min(now, change_at) - epoch) * 3200)
+    return agent_run_cpu.Anchor(now, "test boot", tuple(range(32)),
+                                (busy, 0, 0, total - busy, 0, 0, 0, 0))
+agent_run_cpu.read_anchor = cpu_anchor
 sys.exit(agent_run.main())
 """
 
@@ -69,6 +81,18 @@ class RunnerTests(unittest.TestCase):
         sample = self.root / "host.next"
         sample.write_text(json.dumps([32, 32 << 30, available, load]))
         sample.replace(self.root / "host.json")
+
+    def test_short_cpu_sample_blocks_saturation_then_admits_despite_high_load_average(self):
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        (self.root / "cpu.json").write_text(json.dumps([now, now + 1.8]))
+        self.host(load=31)
+        job = self.job("sampled", 1, "512M")
+        self.wait_for(lambda: self.status_has("0.0 cores"))
+        self.assertFalse((self.root / "sampled.pid").exists())
+        self.started("sampled")
+        self.assertTrue(self.status_has("CPU: short window"))
+        self.stop_job("sampled")
+        self.assertEqual(job.wait(timeout=5), 0)
 
     def gpu(self, used=0, total=16 << 30):
         sample = self.root / "gpu.next"

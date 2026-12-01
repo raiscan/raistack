@@ -27,6 +27,9 @@ class DashboardTests(unittest.TestCase):
         (self.state / "waiting").mkdir()
         self.now = time.monotonic()
         self.source = dashboard.Snapshot(self.state)
+        sampler = patch("agent_run_cpu.read_anchor", return_value=None)
+        sampler.start()
+        self.addCleanup(sampler.stop)
 
     def record(self, path, data, *, locked=True, prefix=b""):
         path.write_bytes(prefix + json.dumps(data).encode())
@@ -76,6 +79,25 @@ class DashboardTests(unittest.TestCase):
             large, small = self.source()["waiting"]
         self.assertEqual(large["admission"], "Live memory headroom")
         self.assertEqual(small["admission"], "Ready in this snapshot")
+
+    def test_dashboard_uses_the_shared_cpu_signal_without_writing_cache(self):
+        from agent_run_cpu import Anchor, measure_cpu
+
+        self.record(self.state / "waiting" / "cpu.json", self.job("cpu"))
+        cpus = tuple(range(16))
+        old = Anchor(10, "test boot", cpus, (0, 0, 0, 0, 0, 0, 0, 0))
+        current = Anchor(11, "test boot", cpus, (1600, 0, 0, 0, 0, 0, 0, 0))
+        with patch("agent_run_cpu.read_anchor", return_value=old):
+            measure_cpu(self.state, False, write=True)
+        cache = self.state / "cpu-sample.json"
+        original = cache.read_bytes()
+        with patch("agent_run_cpu.read_anchor", return_value=current), \
+                patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 24 * GIB, 0)):
+            snapshot = self.source()
+        self.assertEqual(snapshot["machine"]["cpu_signal"], "short window")
+        self.assertEqual(snapshot["machine"]["busy_cores"], 16)
+        self.assertEqual(snapshot["waiting"][0]["admission"], "Live CPU usage")
+        self.assertEqual(cache.read_bytes(), original)
 
     def test_snapshot_reports_vram_reservations(self):
         self.record(self.state / "config.json", {"reserve_vram": "0"}, locked=False)
