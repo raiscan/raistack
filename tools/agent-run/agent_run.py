@@ -2,7 +2,7 @@
 import argparse
 from collections import defaultdict, deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import json
 import os
@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 
+from agent_run_cpu import mark_running, measure_cpu
 from agent_run_usage import UsageSampler, accuracy, recommend
 
 GIB = 1 << 30
@@ -164,9 +165,22 @@ class Budget:
     reserve_vram: int = 0
     total_vram: int = 0
     gpu: str = None
+    cpu_signal: str = "load average fallback"
+    cpu_settling: bool = False
+    total_cores: int = 0
 
     def allows(self, job):
         return job["cores"] <= self.cores and job["mem"] <= self.mem and job.get("vram", 0) <= self.vram
+
+
+def cpu_budget(budget, reading, running, now):
+    if reading.source == "load average fallback":
+        return budget
+    live = 0
+    if reading.source == "short window":
+        startup = sum(job["cores"] for job in running if now - job["started"] < reading.window)
+        live = (budget.total_cores or budget.cores) - budget.reserve_cores - reading.busy - startup
+    return replace(budget, live_cores=live, cpu_signal=reading.source, cpu_settling=reading.settling)
 
 
 def read_budget(config_path):
@@ -224,7 +238,8 @@ def budget_for(config, host, gpu=None):
     vram = max(0, min(total_vram - reserve_vram, max_vram))
     return Budget(cores, mem, total_cores - reserve_cores - load, available - reserve_mem,
                   integer("aging_seconds", 300, 1), reserve_cores, reserve_mem,
-                  vram, total_vram - used_vram - reserve_vram, reserve_vram, total_vram, address)
+                  vram, total_vram - used_vram - reserve_vram, reserve_vram, total_vram, address,
+                  total_cores=total_cores)
 
 
 def exclusive_claim(state):
@@ -290,8 +305,17 @@ def should_drain(job, running, budget, now):
     return bool(running) and now - job["queued"] >= budget.aging
 
 
+def cpu_retry(waiting, running, budget, now):
+    if running or not budget.cpu_settling:
+        return False
+    head = next((job for job in waiting if budget.allows(job)), None)
+    return bool(head and now - head["queued"] >= budget.aging
+                and head["cores"] > budget.live_cores
+                and fits(head, budget.cores, budget.live_mem, budget.live_vram))
+
+
 def select(waiting, running, budget, now, has_slot, turn):
-    if not has_slot:
+    if not has_slot or cpu_retry(waiting, running, budget, now):
         return None
     blocker, _ = turn
     if blocker:
@@ -404,6 +428,8 @@ class Queue:
                     claim = exclusive_claim(self.root)
                     waiting = ordered_waiters(self.waiters(prune=True), now, budget.aging, claim)
                     running, free = self.slots()
+                    reading = measure_cpu(self.root, bool(running), write=True, cores=budget.total_cores)
+                    budget = cpu_budget(budget, reading, running, now)
                     turn = exclusive_turn(waiting, running, budget)
                     blocker, phase = turn
                     next_claim = blocker["id"] if phase == "draining" else None
@@ -423,6 +449,8 @@ class Queue:
                         if uses_gpu(job):
                             job["gpu"] = budget.gpu
                         write_record(lease, job)
+                        if not running:
+                            mark_running(self.root)
                         path.unlink()
                         if next_claim == selected:
                             drain.unlink()
@@ -460,11 +488,13 @@ class Queue:
             budget = self.budget()
             now = time.monotonic()
             running, _ = self.slots()
+            reading = measure_cpu(self.root, bool(running), cores=budget.total_cores)
+            budget = cpu_budget(budget, reading, running, now)
             waiting = ordered_waiters(self.waiters(), now, budget.aging, exclusive_claim(self.root))
             turn = exclusive_turn(waiting, running, budget)
         print(f"Machine budget {resources(budget.cores, budget.mem)}  |  "
               f"Live headroom {max(0, budget.live_cores):.1f} cores / "
-              f"{display_memory(max(0, budget.live_mem))}")
+              f"{display_memory(max(0, budget.live_mem))}  |  CPU: {budget.cpu_signal}")
         if budget.total_vram:
             print(f"GPU {budget.gpu} budget {display_memory(budget.vram)} VRAM  |  "
                   f"Live headroom {display_memory(max(0, budget.live_vram))}")
@@ -475,8 +505,12 @@ class Queue:
                 label = json.dumps(job["label"], ensure_ascii=True)[1:-1]
                 cwd = json.dumps(job["cwd"], ensure_ascii=True)[1:-1]
                 suffix = ""
-                if state == "waiting" and (reason := exclusive_wait_reason(job, running, turn)):
-                    suffix = "  |  " + json.dumps(reason)[1:-1]
+                if state == "waiting":
+                    reason = exclusive_wait_reason(job, running, turn)
+                    if reason is None and cpu_retry(waiting, running, budget, now):
+                        reason = "Refreshing CPU after queue drained"
+                    if reason:
+                        suffix = "  |  " + json.dumps(reason)[1:-1]
                 print(f"{state} {label}  |  pid {job['pid']}  |  "
                       f"{job_resources(job)}  |  "
                       f"{now - job[since]:.1f}s  |  {cwd}{suffix}")

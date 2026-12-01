@@ -78,8 +78,12 @@ and restart a running dashboard to load the new version.
 All agents on this account should use the same `XDG_STATE_HOME`. State lives in
 `${XDG_STATE_HOME:-~/.local/state}/agent-run/`. From the host's online CPU count
 and Linux `MemTotal`, the default reserve is the smaller of one quarter of the resource or 4 cores / 6 GiB respectively. Admission considers both outstanding
-reservations and current `MemAvailable` and one-minute load. A request larger
-than the static budget fails with an error.
+reservations, current `MemAvailable`, and busy CPU cores sampled from Linux
+`/proc/stat`. The roughly one-second sample is shared across launchers and
+shown in the dashboard. New leases are charged against that sample until
+their start falls outside its window. The one-minute load average is used
+when CPU counters are unavailable and remains visible for diagnosis.
+A request larger than the static budget fails with an error.
 
 Override defaults by creating `config.json` in the state directory. Every key
 is optional. Example with lower caps and the default desktop reserves and aging:
@@ -101,7 +105,9 @@ atomically. Short estimates get priority and smaller jobs can fill spare
 capacity. After five minutes a waiter gets arrival-order priority. If the
 oldest aged job cannot fit yet, the queue lets running jobs drain. If the
 queue is idle and live resources still fall short, a job that fits can start.
-The aged job keeps priority when it fits.
+An aged job blocked only on CPU gets one fresh sampling window after the
+last running job leaves before backfill can start. The aged job keeps
+priority when it fits.
 
 Exclusive waiters use the same estimate and aging order. When an exclusive
 waiter reaches the front, it keeps its turn and admission pauses while all

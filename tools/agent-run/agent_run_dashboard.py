@@ -11,9 +11,10 @@ import stat
 import threading
 import time
 
-from agent_run import (SLOTS, budget_for, configured_gpu, display_command, exclusive_claim,
+from agent_run import (SLOTS, budget_for, configured_gpu, cpu_budget, cpu_retry, display_command, exclusive_claim,
                        exclusive_turn, exclusive_wait_reason, gpu_conflict, headroom,
                        host_resources, ordered_waiters, request_flags, select, should_drain)
+from agent_run_cpu import measure_cpu
 from agent_run_usage import TICKS_PER_SECOND, accuracy, process_rows, process_tree, recommend
 
 DEFAULT_PORT = 8767
@@ -284,7 +285,7 @@ def agent_jobs(paths, locks, processes, warnings, now, *, running, previous=None
             owner_chain=processes.chain(holder),
             cores=cores, mem=mem, vram=vram, gpu_exclusive=record.get("gpu_exclusive") is True,
             exclusive=record.get("exclusive") is True,
-            estimate=estimate, queued=queued,
+            estimate=estimate, queued=queued, started=started,
             wait_seconds=elapsed(started if running else now, queued), held_seconds=held,
             remaining_seconds=max(0, estimate - held) if running else None,
         ))
@@ -298,6 +299,7 @@ def admission_reasons(waiting, running, budget, now, complete):
     turn = exclusive_turn(waiting, running, budget) if budget and complete else (None, None)
     selected = select(waiting, running, budget, now, has_slot, turn) if budget and complete else None
     cores, mem, vram = headroom(running, budget) if budget else (0, 0, 0)
+    retrying_cpu = budget and complete and cpu_retry(waiting, running, budget, now)
     draining = False
     earlier_ready = False
     for position, job in enumerate(waiting, 1):
@@ -310,6 +312,8 @@ def admission_reasons(waiting, running, budget, now, complete):
             draining = draining or should_drain(job, running, budget, now)
         elif not has_slot:
             reason = "All lease slots occupied"
+        elif retrying_cpu:
+            reason = "Refreshing CPU after queue drained"
         elif earlier_ready:
             reason = "Earlier waiter can start"
         elif draining:
@@ -320,8 +324,12 @@ def admission_reasons(waiting, running, budget, now, complete):
         else:
             limits = []
             if job["cores"] > cores:
-                limits.append("Live CPU load" if job["cores"] > budget.live_cores
-                              else "Reserved CPU capacity")
+                if budget.cpu_signal == "sampling":
+                    limits.append("Sampling CPU")
+                elif job["cores"] > budget.live_cores:
+                    limits.append("Live CPU usage" if budget.cpu_signal == "short window" else "Live CPU load")
+                else:
+                    limits.append("Reserved CPU capacity")
             if job["mem"] > mem:
                 limits.append("Live memory headroom" if job["mem"] > budget.live_mem
                               else "Reserved memory capacity")
@@ -492,12 +500,11 @@ class Snapshot:
                 if gpu:
                     machine.update(vram_used=gpu[2])
                 budget = budget_for(config, host, gpu)
-                machine.update(asdict(budget))
         except (OSError, KeyError, ValueError):
             warnings.append("The current budget or host counters could not be read.")
         cpu = cpu_times(self.proc)
         machine["busy_cores"] = None
-        if cpu and self.previous_cpu and "total_cores" in machine:
+        if cpu and self.previous_cpu and now - self.sampled <= 2 * REFRESH_SECONDS and "total_cores" in machine:
             active = cpu[0] - self.previous_cpu[0]
             total = cpu[1] - self.previous_cpu[1]
             if 0 <= active <= total and total:
@@ -508,6 +515,13 @@ class Snapshot:
         running, complete_running = agent_jobs(
             (self.state / f"slot-{i}.lock" for i in range(SLOTS)), locks, processes, warnings, now,
             running=True, previous=self.previous, interval=now - self.sampled)
+        if budget:
+            active = [job for job in running if job["liveness"] == "active"]
+            reading = measure_cpu(self.state, bool(active), cores=budget.total_cores)
+            budget = cpu_budget(budget, reading, active, now)
+            machine.update(asdict(budget))
+            if reading.source == "short window":
+                machine["busy_cores"] = reading.busy
         waiting, complete_waiting = agent_jobs(
             sorted((self.state / "waiting").glob("*.json")), locks, processes, warnings, now, running=False)
         try:

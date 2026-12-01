@@ -556,7 +556,9 @@
       ? [num(m.busy_cores), el("small", null, `of ${num(m.total_cores)} cores busy`)]
       : [el("span", {class: "faint"}, "…"), el("small", null, "sampling")]));
     budgetBar($("cpu-bar"), m.total_cores, m.reserved_cores, m.busy_cores, m.reserve_cores);
-    $("cpu-note").textContent = `${num(m.reserved_cores)} of ${num(m.cores)} reserved · load ${num(m.load_1m)} · ${num(m.live_cores)} free`;
+    const cpuGate = m.cpu_signal === "sampling" ? "sampling CPU"
+      : `${num(Math.max(0, m.live_cores))} free (${m.cpu_signal || "load average"})`;
+    $("cpu-note").textContent = `${num(m.reserved_cores)} of ${num(m.cores)} reserved · load ${num(m.load_1m)} · ${cpuGate}`;
     $("mem-value").replaceChildren(bytes(m.mem_available), el("small", null, "available"));
     budgetBar($("mem-bar"), m.total_mem, m.reserved_mem, m.mem_used, m.reserve_mem);
     $("mem-note").textContent = `${bytes(m.reserved_mem)} of ${bytes(m.mem)} reserved · ${bytes(m.live_mem)} free`;
