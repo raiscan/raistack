@@ -32,6 +32,11 @@ def cpu_anchor():
     return agent_run_cpu.Anchor(now, "test boot", tuple(range(32)),
                                 (busy, 0, 0, total - busy, 0, 0, 0, 0))
 agent_run_cpu.read_anchor = cpu_anchor
+import agent_run_net
+net = Path(os.environ['XDG_STATE_HOME']) / 'net.json'
+agent_run_net.probe = lambda targets, timeout=2: json.loads(net.read_text()) if net.exists() else True
+agent_run_net.REFRESH_SECONDS = .1
+agent_run_net.GAP_SECONDS = 3
 sys.exit(agent_run.main())
 """
 
@@ -121,7 +126,7 @@ class RunnerTests(unittest.TestCase):
     def job(self, name, cores, mem, est="10m", code=JOB, flags=()):
         # Distinct working directories represent independent projects.
         cwd = self.root / name
-        cwd.mkdir()
+        cwd.mkdir(exist_ok=True)  # A re-run reuses its directory.
         args = ("--cores", str(cores), "--mem", mem, "--est", est, "--label", name,
                 *flags, "--", sys.executable, "-c", code, name, str(self.root))
         process = subprocess.Popen(self.command(*args), cwd=cwd, env=self.env,
@@ -230,6 +235,110 @@ class RunnerTests(unittest.TestCase):
         self.job("next", 4, "1M")
         self.stop_job("first")
         self.started("next")
+
+    def queued_then_killed(self, sig, flags=()):
+        first = self.job("first", 4, "1M")
+        self.started("first")
+        waiter = self.job("retried", 4, "1M", flags=flags)
+        self.wait_for(lambda: self.status_has("waiting retried"))
+        later = self.job("later", 4, "1M", flags=flags)
+        self.wait_for(lambda: self.status_has("waiting later"))
+        waiter.send_signal(sig)
+        self.assertEqual(waiter.wait(timeout=5), -sig if sig == signal.SIGKILL else 128 + sig)
+        return first, later
+
+    def check_rerun_keeps_place_and_age(self, sig):
+        first, later = self.queued_then_killed(sig)
+        self.assertTrue(self.status_has("detached retried"))
+        self.assertTrue(self.status_has("1 waiting, 1 detached"))
+        time.sleep(.5)
+        resubmitted = time.monotonic()
+        retry = self.job("retried", 4, "1M")
+        self.wait_for(lambda: self.status_has("waiting retried"))
+        self.stop_job("first")
+        self.started("retried")
+        since_retry = time.monotonic() - resubmitted
+        self.assertFalse((self.root / "later.pid").exists())
+        self.stop_job("retried")
+        self.assertEqual(retry.wait(timeout=5), 0)
+        self.assertIn("re-attached to its queued ticket", retry.stderr.read())
+        self.started("later")
+        self.stop_job("later")
+        self.assertEqual(later.wait(timeout=5), 0)
+        waits = {event["label"]: event["wait_seconds"] for event in
+                 map(json.loads, (self.state / "telemetry.jsonl").read_text().splitlines())}
+        # The retried job's wait counts from its first submission.
+        self.assertGreater(waits["retried"], since_retry)
+
+    def test_rerun_after_sigterm_timeout_keeps_place_and_age(self):
+        self.check_rerun_keeps_place_and_age(signal.SIGTERM)
+
+    def test_rerun_after_sigkill_timeout_keeps_place_and_age(self):
+        self.check_rerun_keeps_place_and_age(signal.SIGKILL)
+
+    def test_detached_ticket_expires_without_blocking(self):
+        self.using_budget(ticket_seconds=1)
+        first, later = self.queued_then_killed(signal.SIGTERM)
+        # The waiting job observes connectivity, which starts the clock.
+        self.wait_for(lambda: self.status_has("counting: online"))
+        time.sleep(1.1)
+        self.assertFalse(self.status_has("detached retried"))
+        self.stop_job("first")
+        self.started("later")
+        self.assertFalse((self.root / "retried.pid").exists())  # It never takes a turn.
+        self.stop_job("later")
+        self.assertEqual(later.wait(timeout=5), 0)
+        self.job("after", 4, "1M")
+        self.started("after")
+        self.assertEqual(list((self.state / "waiting").iterdir()), [])
+
+    def test_detached_ticket_expiry_pauses_while_offline(self):
+        self.using_budget(ticket_seconds=1)
+        (self.root / "net.json").write_text("false")
+        first, later = self.queued_then_killed(signal.SIGTERM)
+        time.sleep(1.5)  # Longer than the lifetime, but offline throughout.
+        self.assertTrue(self.status_has("paused: model APIs unreachable"))
+        self.assertTrue(self.status_has("detached retried"))
+        (self.root / "net.json").write_text("true")
+        self.wait_for(lambda: self.status_has("counting: online"))
+        self.assertTrue(self.status_has("detached retried"))  # A fresh full window.
+        time.sleep(1.1)
+        self.assertFalse(self.status_has("detached retried"))
+        self.stop_job("first")
+        self.started("later")
+        self.assertEqual(list((self.state / "waiting").iterdir()), [])
+
+    def check_reattach(self, flags, attached, **config):
+        self.using_budget(**config)
+        self.queued_then_killed(signal.SIGTERM, flags)
+        retry = self.job("retried", 4, "1M", flags=flags)
+        self.wait_for(lambda: self.status_has("waiting retried"))
+        self.stop_job("first")
+        self.wait_for(lambda: (self.root / "later.pid").exists() or (self.root / "retried.pid").exists())
+        self.assertEqual((self.root / "retried.pid").exists(), attached)
+        self.stop_job("later")
+        self.stop_job("retried")
+        self.assertEqual(retry.wait(timeout=5), 0)
+        self.assertEqual("re-attached" in retry.stderr.read(), attached)
+
+    def test_reattach_can_require_a_key(self):
+        self.check_reattach((), False, reattach=False)
+
+    def test_key_reattaches_when_automatic_reattach_is_off(self):
+        self.check_reattach(("--key", "build"), True, reattach=False)
+
+    def test_zero_ticket_lifetime_restores_old_behaviour(self):
+        self.check_reattach((), False, ticket_seconds=0)
+
+    def test_rerun_beside_a_live_waiter_queues_separately(self):
+        self.job("first", 4, "1M")
+        self.started("first")
+        self.job("twin", 4, "1M")
+        self.wait_for(lambda: self.status_has("waiting twin"))
+        twin = self.job("twin", 4, "1M")
+        self.wait_for(lambda: self.cli("--status").stdout.count("waiting twin") == 2)
+        twin.terminate()
+        self.assertIn("same command is already waiting", twin.communicate(timeout=5)[1])
 
     def test_signal_forwarding_and_child_exit_code(self):
         code = """

@@ -53,9 +53,9 @@ def read_anchor():
     return None
 
 
-def read_state(root):
+def read_state(root, name=CACHE_NAME):
     try:
-        fd = os.open(root / CACHE_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return {}

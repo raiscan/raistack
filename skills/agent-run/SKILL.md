@@ -14,6 +14,14 @@ to itself. Use
 `agent-run --status` and `agent-run --stats` to inspect the queue. Keep the
 same `XDG_STATE_HOME` across cooperating agents and keep queued commands alive.
 
+Your place in the queue is kept. Waits can pass an hour, so give your
+command call a long timeout and wait for it. If your command call is killed
+or times out while it is still waiting, run the identical command again from
+the same directory (or with the same `--key NAME`) within 20 minutes of
+being back online. It resumes at the same place and age. Never start a
+parallel copy, and never run the work outside the queue because the wait is
+long. `agent-run --status` shows waiting and detached tickets.
+
 Use `--exclusive` for benchmarks and timing measurements that need the
 machine to themselves. Keep ordinary builds and tests in the shared queue.
 Exclusivity includes the GPU. Set `--cores`, `--mem`, and `--est` as usual.
