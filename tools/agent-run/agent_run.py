@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import tempfile
 import time
 
 from agent_run_cpu import mark_running, measure_cpu
+import agent_run_net as network
 from agent_run_usage import UsageSampler, accuracy, recommend
 
 GIB = 1 << 30
@@ -168,6 +170,11 @@ class Budget:
     cpu_signal: str = "load average fallback"
     cpu_settling: bool = False
     total_cores: int = 0
+    ticket_seconds: int = 1200
+    reattach: bool = True
+    ticket_offline_pause: bool = True
+    log_bypasses: bool = True
+    connectivity_targets: tuple = network.TARGETS
 
     def allows(self, job):
         return job["cores"] <= self.cores and job["mem"] <= self.mem and job.get("vram", 0) <= self.vram
@@ -203,7 +210,8 @@ def budget_for(config, host, gpu=None):
         raise ValueError("config.json must contain an object")
     unknown = config.keys() - {
         "reserve_cores", "reserve_mem", "max_cores", "max_mem", "aging_seconds", "maven_repos",
-        "gpu", "reserve_vram", "max_vram",
+        "gpu", "reserve_vram", "max_vram", "ticket_seconds", "reattach",
+        "ticket_offline_pause", "connectivity_targets", "log_bypasses",
     }
     if unknown:
         raise ValueError(f"Unknown config keys: {', '.join(sorted(unknown))}")
@@ -230,6 +238,15 @@ def budget_for(config, host, gpu=None):
     mem = min(total_mem - reserve_mem, size("max_mem", str(total_mem)))
     if cores <= 0 or mem <= 0:
         raise ValueError("Desktop reserves leave no capacity for agent-run")
+    flags = {key: config.get(key, True) for key in ("reattach", "ticket_offline_pause", "log_bypasses")}
+    for key, value in flags.items():
+        if type(value) is not bool:
+            raise ValueError(f"{key} must be true or false")
+    targets = config.get("connectivity_targets", network.TARGETS)
+    if (not isinstance(targets, (list, tuple)) or not targets or not all(
+            isinstance(target, str) and re.fullmatch(r"[A-Za-z0-9.-]+:[0-9]+", target)
+            for target in targets)):
+        raise ValueError("connectivity_targets must be a non-empty list of host:port strings")
     # VRAM is a third reserved resource. Without a readable GPU the budget is
     # zero, so only jobs that request VRAM are refused.
     address, total_vram, used_vram = gpu or (None, 0, 0)
@@ -239,7 +256,8 @@ def budget_for(config, host, gpu=None):
     return Budget(cores, mem, total_cores - reserve_cores - load, available - reserve_mem,
                   integer("aging_seconds", 300, 1), reserve_cores, reserve_mem,
                   vram, total_vram - used_vram - reserve_vram, reserve_vram, total_vram, address,
-                  total_cores=total_cores)
+                  total_cores=total_cores, ticket_seconds=integer("ticket_seconds", 1200, 0),
+                  connectivity_targets=tuple(targets), **flags)
 
 
 def exclusive_claim(state):
@@ -349,6 +367,21 @@ def write_record(stream, job):
     stream.flush()
 
 
+def ticket_clock(sample, now):
+    if sample is None:
+        return "paused: connectivity not observed recently; windows restart when it is"
+    if not sample["online"]:
+        return "paused: model APIs unreachable"
+    return f"counting: online for {display_duration(now - sample['since'])}"
+
+
+def ticket_left(ticket, lifetime, sample, now):
+    if sample is None or not sample["online"]:
+        return "expiry paused"
+    start = max(ticket.get("detached", now), sample["since"])
+    return f"expires in {display_duration(max(0, lifetime - (now - start)))} unless re-run"
+
+
 def state_path():
     configured = os.environ.get("XDG_STATE_HOME")
     base = Path(configured) if configured else Path.home() / ".local/state"
@@ -373,15 +406,68 @@ class Queue:
     def budget(self):
         return read_budget(self.root / "config.json")
 
-    def waiters(self, *, prune=False):
+    def waiters(self, *, prune=None, detached=None):
+        """Return live waiters, expiring detached tickets when given a budget.
+
+        A launcher killed while waiting leaves an unlocked ticket. The ticket
+        keeps its arrival time for a re-run of the same command to attach to,
+        but takes no part in admission, so it cannot hold up the queue.
+        """
         waiting = []
+        self.tickets = 0
+        sample = network.entry(self.root)
         for path in self.waiting.glob("*.json"):
-            with path.open() as stream:
+            with path.open("r+") as stream:
                 if not acquire(stream):
                     waiting.append(json.load(stream))
-                elif prune:
-                    path.unlink()
+                    continue
+                try:
+                    ticket = json.load(stream)
+                except ValueError:
+                    ticket = {}
+                if prune:
+                    self.tickets += self.expire(path, stream, ticket, prune, sample)
+                elif detached is not None and "key" in ticket:
+                    detached.append(ticket)
         return waiting
+
+    @staticmethod
+    def expire(path, stream, ticket, budget, sample):
+        """Delete an expired ticket, or mark when it detached. Return whether it stays."""
+        now = network.now()  # Boot time, so a suspend is an unobserved gap.
+        detached = ticket.get("detached", now)
+        if not budget.ticket_offline_pause and sample is not None:
+            sample = dict(sample, online=True)
+        # Older launchers leave no key, and a reboot restarts both clocks.
+        if ("key" not in ticket or not budget.ticket_seconds or detached > now
+                or ticket.get("queued", 0) > time.monotonic()
+                or network.expired(detached, budget.ticket_seconds, sample, now)):
+            path.unlink()
+            return False
+        if "detached" not in ticket:
+            ticket["detached"] = now
+            write_record(stream, ticket)
+        return True
+
+    def attach(self, job):
+        """Lock the detached ticket for the same command and inherit its place."""
+        for path in self.waiting.glob("*.json"):
+            stream = path.open("r+")
+            try:
+                free = acquire(stream)
+                ticket = json.load(stream)
+                if ticket.get("key") == job["key"]:
+                    if free:
+                        job.update(id=path.stem, queued=ticket["queued"])
+                        write_record(stream, job)
+                        return stream, path
+                    print(f"agent-run: the same command is already waiting (pid {ticket['pid']}); "
+                          "queueing this call separately", file=sys.stderr, flush=True)
+            except BaseException:
+                stream.close()
+                raise
+            stream.close()
+        return None, None
 
     def slots(self):
         running, free = [], None
@@ -402,7 +488,7 @@ class Queue:
         return running, free
 
     @contextmanager
-    def admission(self, job, signals):
+    def admission(self, job, signals, keyed=False):
         waiter = None
         lease = None
         try:
@@ -412,6 +498,20 @@ class Queue:
                     now = time.monotonic()
                     budget = self.budget()
                     self.check_size(job, budget)
+                    if waiter is None and budget.log_bypasses:
+                        # A launcher takes its turn scanning for heavy work outside the queue.
+                        from agent_run_bypass import scan_in_background
+
+                        scan_in_background(self.root)
+                    if waiter is None and "key" in job:
+                        if not budget.ticket_seconds or not (budget.reattach or keyed):
+                            del job["key"]
+                        else:
+                            self.waiters(prune=budget)
+                            waiter, path = self.attach(job)
+                            if waiter is not None:
+                                print(f"agent-run: re-attached to its queued ticket from "
+                                      f"{display_duration(now - job['queued'])} ago", file=sys.stderr)
                     if waiter is None:
                         fd, name = tempfile.mkstemp(suffix=".json", dir=self.waiting)
                         path = Path(name)
@@ -426,7 +526,7 @@ class Queue:
                             path.unlink()
                             raise
                     claim = exclusive_claim(self.root)
-                    waiting = ordered_waiters(self.waiters(prune=True), now, budget.aging, claim)
+                    waiting = ordered_waiters(self.waiters(prune=budget), now, budget.aging, claim)
                     running, free = self.slots()
                     reading = measure_cpu(self.root, bool(running), write=True, cores=budget.total_cores)
                     budget = cpu_budget(budget, reading, running, now)
@@ -458,10 +558,17 @@ class Queue:
                     ahead = next(index for index, candidate in enumerate(waiting)
                                  if candidate["id"] == job["id"])
                 if now >= notice:
+                    if not notice and "key" in job:
+                        print(f"agent-run: if this call is stopped while waiting, re-run the same command "
+                              f"within {display_duration(budget.ticket_seconds)} to keep its place",
+                              file=sys.stderr)
                     print(f"agent-run: waiting for {job_resources(job)}; "
                           f"{ahead} {'job' if ahead == 1 else 'jobs'} ahead "
                           f"({now - job['queued']:.0f}s waited)", file=sys.stderr, flush=True)
                     notice = now + 15
+                if self.tickets:
+                    # Outside the gate: the probe runs in a background thread.
+                    network.refresh(self.root, budget.connectivity_targets, budget.ticket_offline_pause)
                 time.sleep(POLL_SECONDS)
             if lease is None:
                 raise InterruptedError
@@ -471,7 +578,9 @@ class Queue:
                 lease.close()  # Never unlock an open-file description inherited by a child.
             if waiter is not None:
                 with self.gate():
-                    path.unlink(missing_ok=True)
+                    # A signalled caller leaves its ticket for a re-run to attach to.
+                    if not (signals.pending and "key" in job):
+                        path.unlink(missing_ok=True)
                     waiter.close()
 
     @staticmethod
@@ -490,16 +599,27 @@ class Queue:
             running, _ = self.slots()
             reading = measure_cpu(self.root, bool(running), cores=budget.total_cores)
             budget = cpu_budget(budget, reading, running, now)
-            waiting = ordered_waiters(self.waiters(), now, budget.aging, exclusive_claim(self.root))
+            detached = []
+            waiting = ordered_waiters(self.waiters(detached=detached), now, budget.aging,
+                                      exclusive_claim(self.root))
             turn = exclusive_turn(waiting, running, budget)
+        sample = network.entry(self.root)
+        if sample is not None and not budget.ticket_offline_pause:
+            sample = dict(sample, online=True)
+        boot = network.now()
+        detached = [ticket for ticket in detached if budget.ticket_seconds and not network.expired(
+            ticket.get("detached", boot), budget.ticket_seconds, sample, boot)]
         print(f"Machine budget {resources(budget.cores, budget.mem)}  |  "
               f"Live headroom {max(0, budget.live_cores):.1f} cores / "
               f"{display_memory(max(0, budget.live_mem))}  |  CPU: {budget.cpu_signal}")
         if budget.total_vram:
             print(f"GPU {budget.gpu} budget {display_memory(budget.vram)} VRAM  |  "
                   f"Live headroom {display_memory(max(0, budget.live_vram))}")
-        print(f"{len(running)} running, {len(waiting)} waiting")
-        for state, jobs, since in (("running", running, "started"), ("waiting", waiting, "queued")):
+        print(f"{len(running)} running, {len(waiting)} waiting, {len(detached)} detached")
+        if detached:
+            print("Detached tickets " + ticket_clock(sample, boot))
+        for state, jobs, since in (("running", running, "started"), ("waiting", waiting, "queued"),
+                                   ("detached", detached, "queued")):
             for job in jobs:
                 # Escape control characters before displaying caller-supplied text.
                 label = json.dumps(job["label"], ensure_ascii=True)[1:-1]
@@ -511,6 +631,8 @@ class Queue:
                         reason = "Refreshing CPU after queue drained"
                     if reason:
                         suffix = "  |  " + json.dumps(reason)[1:-1]
+                elif state == "detached":
+                    suffix = "  |  " + ticket_left(job, budget.ticket_seconds, sample, boot)
                 print(f"{state} {label}  |  pid {job['pid']}  |  "
                       f"{job_resources(job)}  |  "
                       f"{now - job[since]:.1f}s  |  {cwd}{suffix}")
@@ -722,12 +844,17 @@ def update(source=None, out=sys.stdout):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, usage=(
         "%(prog)s [--mem 4G] [--cores 4] [--vram 8G] [--gpu-exclusive] [--exclusive] "
-        "[--est 10m] [--label LABEL] [--java-cores] -- COMMAND ...\n"
+        "[--est 10m] [--label LABEL] [--key KEY] [--java-cores] -- COMMAND ...\n"
         "       %(prog)s --suggest --label LABEL [-- COMMAND ...]\n"
-        "       %(prog)s --status | --stats | --dashboard [--port N] | --update"))
+        "       %(prog)s --status | --stats | --bypasses | --watch-bypasses | --dashboard [--port N]"
+        " | --update"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="show running and waiting jobs")
     mode.add_argument("--stats", action="store_true", help="summarize completed-job telemetry")
+    mode.add_argument("--bypasses", action="store_true",
+                      help="show heavy work that agents ran outside the queue")
+    mode.add_argument("--watch-bypasses", action="store_true",
+                      help="scan for heavy work outside the queue until stopped")
     mode.add_argument("--suggest", action="store_true", help="recommend reservations from recent runs")
     mode.add_argument("--dashboard", action="store_true", help="serve the local read-only dashboard")
     mode.add_argument("--update", action="store_true", help="fast-forward this installation's Git checkout")
@@ -740,21 +867,25 @@ def main(argv=None):
     parser.add_argument("--exclusive", action="store_true", help="run alone on the shared machine")
     parser.add_argument("--est", help="expected run time for queue ordering, such as 10m")
     parser.add_argument("--label", help="name to show in the queue")
+    parser.add_argument("--key", help="re-attach to a stopped call's queue place by this name "
+                        "instead of by the same command in the same directory")
     parser.add_argument("--java-cores", action="store_true", help="export a JVM processor-count hint")
     argv = sys.argv[1:] if argv is None else argv
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
     command = argv[split + 1:]
-    observation = args.status or args.stats or args.dashboard or args.update or args.suggest
+    observation = (args.status or args.stats or args.dashboard or args.update or args.suggest
+                   or args.bypasses or args.watch_bypasses)
     if args.port is not None and (not args.dashboard or not 0 <= args.port <= 65535):
         parser.error("--port requires --dashboard and must be between 0 and 65535")
     reservations = (args.java_cores or args.gpu_exclusive or args.exclusive or any(
-        value is not None for value in (args.mem, args.cores, args.vram, args.est)))
+        value is not None for value in (args.mem, args.cores, args.vram, args.est, args.key)))
     if args.suggest:
         if not args.label or reservations or (split < len(argv) and not command):
             parser.error("--suggest requires --label and accepts an optional command shape after --")
     elif observation and (split < len(argv) or reservations or args.label is not None):
-        parser.error("--status, --stats, --dashboard and --update do not take a command or resource options")
+        parser.error("--status, --stats, --bypasses, --dashboard and --update "
+                     "do not take a command or resource options")
     if not observation and not command:
         parser.error("supply a command after --")
 
@@ -762,6 +893,16 @@ def main(argv=None):
         if args.update:
             return update()
         state = state_path()
+        if args.bypasses or args.watch_bypasses:
+            from agent_run_bypass import show, watch
+
+            if args.bypasses:
+                return show(state)
+            try:
+                watch(state)
+            except KeyboardInterrupt:
+                pass
+            return 0
         if args.dashboard:
             from agent_run_dashboard import DEFAULT_PORT, serve
 
@@ -783,9 +924,12 @@ def main(argv=None):
                    exclusive=args.exclusive, gpu_exclusive=args.gpu_exclusive or args.exclusive,
                    estimate=estimate, pid=os.getpid(), cwd=os.getcwd(),
                    label=args.label or Path(command[0]).name, command=display_command(command))
+        # Only a digest of the command is stored, like the display command.
+        identity = json.dumps([job["cwd"], command if args.key is None else ["--key", args.key]])
+        job["key"] = hashlib.sha256(identity.encode()).hexdigest()[:32]
         with Signals().installed() as signals:
             try:
-                with queue.admission(job, signals) as lease:
+                with queue.admission(job, signals, keyed=args.key is not None) as lease:
                     code, used = signals.run(command, lease, cores if args.java_cores else None,
                                              job.get("gpu"))
                     if used is not None:

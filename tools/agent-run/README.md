@@ -11,6 +11,7 @@ agent-run --vram 10G --cores 2 --mem 4G --label "Whisper" -- python transcribe.p
 agent-run --exclusive --cores 2 --mem 2G --est 1m --label "Frame timing" -- ./measure
 agent-run --status
 agent-run --stats
+agent-run --bypasses
 agent-run --suggest --label "Build"
 agent-run --dashboard
 agent-run --update
@@ -96,7 +97,11 @@ is optional. Example with lower caps and the default desktop reserves and aging:
   "max_mem": "18G",
   "aging_seconds": 300,
   "gpu": "0000:03:00.0",
-  "reserve_vram": "1G"
+  "reserve_vram": "1G",
+  "ticket_seconds": 1200,
+  "reattach": true,
+  "ticket_offline_pause": true,
+  "connectivity_targets": ["api.anthropic.com:443", "chatgpt.com:443"]
 }
 ```
 
@@ -131,10 +136,87 @@ that starts a worker can preserve the descriptor identified by
 Keep the state directory and slot files in place while the queue is in use.
 
 `--status` shows running and waiting labels, requesting PIDs, elapsed times,
-reservations, directories, and any exclusive job blocking admission. `--stats`
+reservations, directories, any exclusive job blocking admission, and detached
+tickets that a re-run can still attach to. `--stats`
 summarizes completed wait/hold times and counts machine-exclusive completions
 and nonzero exits from `telemetry.jsonl`. A launcher killed before completion
 cannot write a completion event.
+
+## Re-attaching after a caller stops
+
+Agent tools stop long commands: a time limit, an interrupt, or the end of a
+turn can kill a launcher that is still waiting. The waiter then leaves a
+detached ticket with its arrival time. Running the same command again from
+the same directory re-attaches to that ticket, so the job keeps its place and
+its age for aging priority. Telemetry counts the wait from the first
+submission. A detached ticket never takes part in admission, so it cannot
+hold up other jobs or an exclusive drain, and its command never runs unless a
+caller re-attaches. Only a launcher stopped by a signal while waiting leaves a
+ticket; a job that already started is not kept.
+
+Tickets are matched by a digest of the working directory and the full
+command. `--key NAME` matches by name within the directory instead, for
+re-runs whose command line changes. A re-run made while the original is still
+waiting queues separately and says so. Set `reattach` to `false` to
+re-attach only calls that pass `--key`.
+
+A detached ticket expires after `ticket_seconds` (1200 by default; 0 disables
+tickets) of continuous internet since the later of its detach time and the
+end of the last outage. Agents cannot re-run anything while their model APIs
+are unreachable, so the clock stops during an outage and every ticket gets a
+fresh full window when connectivity returns. While detached tickets exist, a
+waiting launcher checks connectivity at most every 30 seconds in a background
+thread, never under the admission lock: a verified TLS handshake with a 2
+second timeout to each of `connectivity_targets` (default
+`api.anthropic.com:443`, `chatgpt.com:443` and `api.openai.com:443`), online
+when any succeeds. No request is sent after the handshake. The result is
+shared in `network-sample.json`, kept per network namespace so a sandboxed
+launcher without network cannot mark the host offline. A gap of more than
+three minutes without a sample (nobody polling, or a suspend, since the clock
+counts suspended time) counts as unknown and restarts every window; unknown
+never expires a ticket. Set `ticket_offline_pause` to `false` to count time
+whether or not the APIs are reachable (gaps still restart the window and no
+probe is sent). `--status` shows whether ticket expiry is counting or paused.
+Expired tickets are removed by the next admission. Launchers from before this
+change delete detached tickets, so update them all to rely on it.
+
+## Logging work outside the queue
+
+agent-run logs heavy work that agents start outside the queue, for any
+harness. While a launcher is alive it takes a turn, one process at a time,
+at sampling Linux process counters once a second in a background thread.
+A job counts when it uses at least 0.9 cores over a sample, or 1 GiB of
+memory, summed over the processes it started. It must run under a shell (or
+carry Codex's tool call id) beneath a Claude Code, Codex, Antigravity, Grok
+or T3 Code process, with no agent-run launcher among its ancestors. Harness
+helpers such as MCP or language servers do not count.
+
+Each record holds when the job started, the harness, the T3 thread id and
+title (read-only from T3's database), the harness session id, the working
+directory, the command shown the same sanitized way as queue records, and
+its CPU and memory. Only `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
+`CODEX_THREAD_ID` and `CODEX_TOOL_CALL_ID` are read from process
+environments. Why is best effort, up to 160 characters: the description of
+the matching Bash call in a Claude Code transcript, or the assistant text
+before the matching call in the Codex thread log. Antigravity and Grok keep
+no readable tool-call records here, so their entries have no why. The log is
+`bypasses.jsonl` in the state directory, owner-only, and trimmed to its
+newer half past 512 KiB. Nothing leaves the machine. View it with
+`agent-run --bypasses`. Set `log_bypasses` to `false` to stop launchers
+scanning.
+
+Jobs shorter than about half a second, and work started while no launcher
+is alive, are missed. For continuous coverage run `agent-run
+--watch-bypasses`, for example as a user service:
+
+```ini
+# ~/.config/systemd/user/agent-run-bypasses.service
+[Service]
+ExecStart=%h/.local/bin/agent-run --watch-bypasses
+Restart=on-failure
+[Install]
+WantedBy=default.target
+```
 
 ## Usage feedback
 
