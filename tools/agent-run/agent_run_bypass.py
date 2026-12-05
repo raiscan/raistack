@@ -62,6 +62,35 @@ def tags(proc, pid):
     return found
 
 
+def parent_and_name(proc, pid):
+    try:
+        data = (proc / str(pid) / "stat").read_bytes().decode(errors="replace")
+    except OSError:
+        return None, None
+    head, _, rest = data.rpartition(")")
+    fields = rest.split()
+    return (int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else None), head.partition("(")[2]
+
+
+def agent_identity(proc=Path("/proc"), pid=None, environ=None):
+    """Name the agent harness, T3 thread and harness session that launched this process.
+
+    The harness is the nearest ancestor named like one, as in bypass scans.
+    The ids come from the launcher's own environment, which agents inherit.
+    """
+    environ = os.environ if environ is None else environ
+    pid, harness, seen = pid or os.getpid(), None, set()
+    while pid and pid not in seen and len(seen) < 64:
+        seen.add(pid)
+        pid, name = parent_and_name(proc, pid)
+        if name in HARNESSES:
+            harness = HARNESSES[name]
+            break
+    session = environ.get(SESSION_TAGS.get(harness, ""))
+    found = dict(harness=harness, thread=environ.get("T3CODE_THREAD_ID"), session=session)
+    return {key: value[:96] for key, value in found.items() if value}
+
+
 def excerpt(text):
     text = " ".join(str(text).split())
     return text if len(text) <= WHY_CHARS else text[:WHY_CHARS - 1] + "…"

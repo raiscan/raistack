@@ -14,6 +14,7 @@ agent-run --stats
 agent-run --bypasses
 agent-run --suggest --label "Build"
 agent-run --dashboard
+agent-run --audit-transcripts
 agent-run --update
 ```
 
@@ -274,11 +275,45 @@ locks, or removing stale records.
 
 Recent completions compare measured CPU, RSS, runtime, and available VRAM
 with the requests and show suggested flags for each measured run. The
-Analytics tab filters by time range and job label, with queue wait
-percentiles, a UTC heatmap of mean wait by completion time, and counts of
-measured jobs that exceeded each request. It uses up to 500 records from the
-latest 512 KiB of the completion log. Older records without usage still
-contribute to wait charts.
+Analytics tab (`http://127.0.0.1:8767/#analytics`) is for finding
+bottlenecks and checking how agents use the queue. It reads the whole
+completion log (up to its latest 64 MiB), `bypasses.jsonl`, T3's thread table
+read-only, and the transcript audit below, and filters by time range, label,
+and grouping by label or command. Each view ends with a finding that names
+the action its numbers point to:
+
+- Data coverage: the share of completions with measured usage, a known agent,
+  and recorded wait reasons. Treat views built on low coverage with care.
+- Why jobs waited: total wait split by blocking cause (CPU or memory
+  reservations, live load, GPU, exclusive jobs, queue order, slots). A
+  launcher records its own reason every poll in `wait_reasons`; time spent
+  under combined reasons is split equally, and wait from older launchers is
+  shown as unrecorded.
+- Reserved and used cores over time against the core budget, and jobs
+  waiting over time.
+- Reserved above peak: core-hours reserved above each run's own measured
+  peak, by group, with suggested flags.
+- Where the wait went: wait percentiles, failures, and core-hours per label
+  or command, sortable.
+- Agents: per T3 thread or harness session, runs, heavy commands run
+  outside the queue, failures (third and later consecutive failures of the
+  same job in the same directory count as repeats), reserved core-hours, and
+  median measured-to-requested ratios for cores, memory, and runtime.
+- A UTC heatmap of mean wait by completion time.
+
+New launchers stamp completions with `agent`: the harness (the nearest
+ancestor process named like one), `T3CODE_THREAD_ID`, and the harness session
+id from the launcher's environment. Set `log_agents` to `false` to stop
+recording them. Older completions are attributed to a T3 thread only when
+their directory is inside a worktree that exactly one thread owned; a
+project's own checkout is shared, so jobs run there stay unattributed.
+
+`agent-run --audit-transcripts` scans the last 30 days of Claude Code and
+Codex transcripts for build, test, and media commands, counts how many went
+through agent-run and how many of those gave `--cores`, `--mem`, and `--est`,
+and writes an owner-only `transcript-audit.json` summary with sanitized
+command shapes. The Analytics tab shows the latest summary. Run it through the
+queue; it reads many gigabytes of transcripts.
 
 Running agent-run jobs show CPU cores used since the previous refresh and
 current summed process-tree RSS alongside their reservations. CPU needs two
