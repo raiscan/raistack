@@ -174,6 +174,36 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("3 completed", self.cli("--stats").stdout)
         self.assertIn("waiting for 1 core / 1G", third.stderr.read())
 
+    def test_completion_records_wait_reasons_and_launching_agent(self):
+        self.env.update(T3CODE_THREAD_ID="thread-under-test", CLAUDE_CODE_SESSION_ID="session-under-test")
+        first = self.job("first", 4, "1M")
+        self.started("first")
+        second = self.job("second", 4, "1M")
+        self.wait_for(lambda: self.status_has("waiting second"))
+        time.sleep(.6)
+        self.stop_job("first")
+        self.started("second")
+        self.stop_job("second")
+        self.assertEqual(first.wait(timeout=5), 0)
+        self.assertEqual(second.wait(timeout=5), 0)
+        events = {e["label"]: e for e in map(json.loads, (self.state / "telemetry.jsonl").read_text().splitlines())}
+        waited = events["second"]
+        self.assertEqual(waited["agent"]["thread"], "thread-under-test")
+        self.assertGreater(waited["wait_reasons"]["Reserved CPU capacity"], .5)
+        # Per-poll accounting covers the wait up to one poll interval.
+        self.assertAlmostEqual(sum(waited["wait_reasons"].values()), waited["wait_seconds"], delta=.3)
+        self.assertNotIn("wait_reasons", events["first"])
+
+    def test_agent_logging_can_be_disabled(self):
+        self.using_budget(log_agents=False)
+        self.env.update(T3CODE_THREAD_ID="thread-under-test")
+        job = self.job("quiet", 1, "1M")
+        self.started("quiet")
+        self.stop_job("quiet")
+        self.assertEqual(job.wait(timeout=5), 0)
+        event = json.loads((self.state / "telemetry.jsonl").read_text())
+        self.assertNotIn("agent", event)
+
     def test_core_limit_and_short_job_preference(self):
         first = self.job("first", 4, "1M")
         self.started("first")

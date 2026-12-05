@@ -13,6 +13,7 @@
     --amber: #95600f; --amber-soft: #fcefd6; --red: #b0432b; --red-soft: #fae4dd; --violet: #6a4a94; --violet-soft: #eee7f7;
     --teal: #12707a; --teal-soft: #dcf1f2; --orange: #a5521c; --orange-soft: #fbe9dc;
     --shadow: 0 1px 2px #1b22300f;
+    --s1: #2f62c9; --s2: #a5521c;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -22,6 +23,7 @@
       --amber: #e6b660; --amber-soft: #352a14; --red: #ef8f74; --red-soft: #3a211a; --violet: #c0a4e6; --violet-soft: #2a2340;
       --teal: #6fcfd8; --teal-soft: #173337; --orange: #f0a673; --orange-soft: #3a2618;
       --shadow: none;
+      --s1: #5f8ee0; --s2: #c9773f;
     }
   }
   * { box-sizing: border-box }
@@ -143,6 +145,7 @@
   .repo h3 { display: flex; align-items: center; gap: 6px; margin: 0 2px 7px; font-size: 12px; font-weight: 600; color: var(--muted) }
 
   .tabs, .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px }
+  #history-label { max-width: 28em }
   .tabs button, .filters select { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: var(--panel); color: var(--ink) }
   .tabs button { cursor: pointer }
   .tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650 }
@@ -162,7 +165,35 @@
   .heatmap td { width: 3.8%; height: 17px; border-radius: 3px; background: var(--track) }
   .heatmap td[data-sampled] { background: color-mix(in srgb, var(--accent) var(--intensity), var(--accent-soft)) }
 
+  .coverage { display: flex; flex-wrap: wrap; gap: 6px; margin: -4px 0 16px }
+  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); margin-bottom: 16px }
+  .kpis .value { font-size: 20px; margin: 4px 0 2px }
+  .finding { margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--panel-2); color: var(--ink); font-size: 12px }
+  .finding b { font-weight: 650 }
+  .finding .act { display: block; margin-top: 3px; color: var(--accent) }
+  .stack { display: grid; gap: 16px; margin-bottom: 16px }
+  .bars .chart-row { grid-template-columns: minmax(9em, 13em) 1fr minmax(8em, auto) }
+  .bars .chart-row > span:first-child { overflow-wrap: anywhere }
+  .bars .note { grid-column: 1 / -1; margin-top: -6px; font-size: 11px; color: var(--faint) }
+  .plot { position: relative }
+  .plot svg { display: block; width: 100%; height: auto; overflow: visible }
+  .plot .grid line { stroke: var(--line-2) } .plot .grid text, .plot .axis text { fill: var(--faint); font-size: 10px }
+  .plot .budget-line { stroke: var(--muted); stroke-dasharray: 4 3; stroke-width: 1.5 }
+  .plot .reserved { fill: color-mix(in srgb, var(--s1) 22%, transparent); stroke: var(--s1); stroke-width: 2 }
+  .plot .used { fill: none; stroke: var(--s2); stroke-width: 2 }
+  .plot .waiting { fill: color-mix(in srgb, var(--muted) 30%, transparent); stroke: var(--muted); stroke-width: 1.5 }
+  .plot .cross { stroke: var(--ink); stroke-width: 1; opacity: .35 }
+  .tip { position: absolute; pointer-events: none; padding: 6px 8px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 2px 8px #0002; font-size: 11.5px; white-space: nowrap; z-index: 1 }
+  .swatch { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: 3px }
+  .sw-res { background: var(--s1) } .sw-used { background: var(--s2) } .sw-budget { background: repeating-linear-gradient(90deg, var(--muted) 0 4px, transparent 4px 7px) } .sw-wait { background: var(--muted) }
+  .grid-table td, .grid-table th { padding: 7px 10px }
+  .grid-table th button { all: unset; cursor: pointer } .grid-table th button:focus-visible { outline: 2px solid var(--accent) }
+  .grid-table th[aria-sort] button::after { content: " ↓" }
+  .ratio.hi { color: var(--red); font-weight: 600 } .ratio.lo { color: var(--amber); font-weight: 600 }
+  .funnel .chart-row { grid-template-columns: minmax(12em, 16em) 1fr minmax(6em, auto) }
+
   @media (max-width: 900px) {
+    .kpis { grid-template-columns: repeat(3, 1fr) }
     .overview { grid-template-columns: 1fr 1fr }
     .stat:nth-child(3) { border-left: 0 } .stat:nth-child(-n+2) { border-bottom: 1px solid var(--line-2) }
     .split { grid-template-columns: 1fr }
@@ -172,6 +203,9 @@
     .host, .hide-sm, .hint { display: none }
     .show-sm { display: flex !important; margin-top: 6px }
     .overview { grid-template-columns: 1fr }
+    .kpis { grid-template-columns: 1fr 1fr } .kpis .value { font-size: 16px; white-space: normal }
+    .filters label { display: flex; align-items: center; gap: 6px; width: 100% } .filters select { flex: 1; min-width: 0 }
+    .bars .chart-row, .funnel .chart-row { grid-template-columns: 1fr auto } .bars .chart-row .mini, .funnel .chart-row .mini { grid-column: 1 / -1; grid-row: 2 }
     .stat { border-left: 0; border-bottom: 1px solid var(--line-2) } .stat:last-child { border-bottom: 0 }
     .progress { width: 100px } .progress .line .faint { display: none }
     td { padding: 9px 10px }
@@ -276,14 +310,40 @@
   </div>
   <section id="analytics-view" aria-label="Queue analytics" hidden>
     <div class="filters">
-      <label>Range <select id="history-range"><option value="24">Last 24 hours</option><option value="168">Last 7 days</option><option value="0">All loaded history</option></select></label>
+      <label>Range <select id="history-range"><option value="24">Last 24 hours</option><option value="168" selected>Last 7 days</option><option value="720">Last 30 days</option><option value="0">All history</option></select></label>
+      <label>Group by <select id="history-group"><option value="label">Label</option><option value="command">Command</option></select></label>
       <label>Job <select id="history-label"><option value="">All labels</option></select></label>
       <span class="muted" id="history-count"></span>
     </div>
-    <div class="split">
-      <article class="card chart"><h3>Queue wait percentiles</h3><p>Wait from submission to admission.</p><div id="wait-chart"></div></article>
-      <article class="card chart"><h3>Requests exceeded</h3><p>Share of measured runs that exceeded each request.</p><div id="accuracy-chart"></div></article>
+    <div class="coverage" id="coverage" aria-label="Data coverage"></div>
+    <div class="card overview kpis" id="kpis"></div>
+    <div class="stack">
+      <article class="card chart"><h3>Why jobs waited</h3><p>Total queue wait by what blocked admission, recorded by each launcher every poll.</p><div class="bars" id="reason-chart"></div><div id="reason-finding"></div></article>
+      <article class="card chart"><h3>Reserved and used cores</h3><p>Average cores reserved by running jobs and cores measured in use, per time bin, against the queue's core budget.</p>
+        <div class="key" id="timeline-key"><span><i class="swatch sw-res"></i>Reserved</span><span><i class="swatch sw-used"></i>Used (measured jobs)</span><span><i class="swatch sw-budget"></i>Core budget</span></div>
+        <div class="plot" id="timeline"></div><div id="capacity-finding"></div></article>
+      <article class="card chart"><h3>Jobs waiting</h3><p>Average number of jobs waiting for admission, per time bin.</p><div class="plot" id="waiting-plot"></div></article>
     </div>
+    <div class="split" style="margin-bottom:16px">
+      <article class="card chart"><h3>Reserved above peak</h3><p>Core-hours reserved above each run's own measured peak, by group.</p><div class="bars" id="idle-chart"></div><div id="idle-finding"></div></article>
+      <article class="card chart"><h3>Requests exceeded</h3><p>Share of measured runs that used more than they asked for.</p><div id="accuracy-chart"></div><div id="repeat-finding"></div></article>
+    </div>
+    <section>
+      <div class="head"><svg class="i"><use href="#i-layers"/></svg><h2>Where the wait went</h2><span class="count" id="groups-count">0</span></div>
+      <div class="card table grid-table" id="groups"></div>
+      <div id="hygiene-finding"></div>
+    </section>
+    <section>
+      <div class="head"><svg class="i"><use href="#i-agent"/></svg><h2>Agents</h2><span class="count" id="agents-count">0</span>
+        <span class="hint"><svg class="i sm"><use href="#i-info"/></svg>Ratios are measured ÷ requested (median)</span></div>
+      <div class="chips" id="harnesses" style="margin-bottom:8px"></div>
+      <div class="card table grid-table" id="agents"></div>
+      <div id="agents-finding"></div>
+    </section>
+    <section id="audit-section" hidden>
+      <div class="head"><svg class="i"><use href="#i-term"/></svg><h2>Transcript audit</h2><span class="hint" id="audit-when"></span></div>
+      <div class="card chart funnel" id="audit"></div>
+    </section>
     <article class="card chart heatmap"><h3>When jobs waited longest</h3><p>Mean queue wait by completion day and hour, UTC. Grey cells have no samples.</p><div id="wait-heatmap"></div></article>
   </section>
 </main>
@@ -307,7 +367,7 @@
   const ago = t => ok(t) ? `${dur(Date.now() / 1000 - t)} ago` : "—";
   const sampleDuration = seconds => ok(seconds) && seconds < 60 ? `${num(seconds)}s` : dur(seconds);
   const RECENT_ROWS = 8;
-  let showAllRecent = false, lastRecent = [], history = [];
+  let showAllRecent = false, lastRecent = [];
   const AGENT = /^(claude|codex|opencode|gemini|aider|cursor|goose|amp)/i;
   const PLUMBING = /^(systemd|init|bash|zsh|sh|fish|dash|sudo|env|python3?|node|t3code)$/;
 
@@ -464,51 +524,218 @@
     return el("div", {class: "chart-row"}, label, el("div", {class: "mini", "aria-hidden": "true"},
       el("b", {class: over ? "over" : "", style: `width:${fraction * 100}%`})), el("span", {class: "num r"}, value));
   }
-  function renderAnalytics() {
-    const select = $("history-label"), selected = select.value;
-    const labels = [...new Set(history.map(job => job.label).filter(Boolean))].sort();
-    if (JSON.stringify(labels) !== JSON.stringify([...select.options].slice(1).map(option => option.value))) {
-      select.replaceChildren(el("option", {value: ""}, "All labels"),
-        ...labels.map(label => el("option", {value: label}, label)));
-      select.value = labels.includes(selected) ? selected : "";
-    }
-    const hours = Number($("history-range").value);
-    const since = hours ? Date.now() / 1000 - hours * 3600 : 0;
-    const rows = history.filter(job => job.time >= since && (!select.value || job.label === select.value));
-    const measured = rows.filter(job => job.usage);
-    $("history-count").textContent = `${rows.length} completions · ${measured.length} measured`;
-    const waits = rows.map(job => job.wait_seconds).sort((a, b) => a - b);
-    const empty = () => el("div", {class: "empty"}, "No samples in this selection.");
-    $("wait-chart").replaceChildren(...(waits.length ? [.5, .9, .95].map(q => {
-      const value = waits[Math.ceil(waits.length * q) - 1];
-      return chartRow(`p${Math.round(q * 100)}`, value / (waits.at(-1) || 1), sampleDuration(value));
-    }) : [empty()]));
-    $("accuracy-chart").replaceChildren(...(measured.length ? [
-      ["CPU", "cores", measured], ["Memory", "memory", measured], ["Runtime", "time", measured],
-      ["VRAM", "VRAM", measured.filter(job => ok(job.usage.peak_vram))]
-    ].map(([label, key, jobs]) => {
-      const count = jobs.filter(job => job.overused.includes(key)).length;
-      return chartRow(label, jobs.length ? count / jobs.length : 0, jobs.length ? `${count} / ${jobs.length}` : "—", true);
-    }) : [empty()]));
-    $("wait-heatmap").replaceChildren(rows.length ? waitHeatmap(rows) : empty());
+  let analytics = null, analyticsTimer = null, agentSort = "reserved_core_hours", groupSort = "wait_total";
+  const hrs = v => ok(v) ? `${num(v)} h` : "—";
+  const share = (a, b) => !b ? "—" : a > 0 && a / b < .005 ? "<1%" : `${Math.round(a / b * 100)}%`;
+  const TABLE_ROWS = 12;
+  const expanded = {groups: false, agents: false};
+  function capped(name, rows) {
+    if (rows.length <= TABLE_ROWS) return [rows, null];
+    const more = el("button", {class: "more", type: "button", style: "margin:8px 14px"}, expanded[name] ? "Show fewer" : `Show all ${rows.length}`);
+    more.addEventListener("click", () => { expanded[name] = !expanded[name]; renderAnalytics(); });
+    return [expanded[name] ? rows : rows.slice(0, TABLE_ROWS), more];
   }
-  function waitHeatmap(rows) {
-    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const bins = Array.from({length: 168}, () => ({sum: 0, count: 0}));
-    for (const job of rows) {
-      const finished = new Date(job.time * 1000);
-      const bin = bins[finished.getUTCDay() * 24 + finished.getUTCHours()];
-      bin.sum += job.wait_seconds;
-      bin.count++;
+  const empty = () => el("div", {class: "empty"}, "No samples in this selection.");
+  function findingBox(f) {
+    return f ? el("p", {class: "finding"}, el("b", null, "Finding: "), f.text, f.action ? el("span", {class: "act"}, "→ ", f.action) : null) : null;
+  }
+  function analyticsUrl() {
+    const q = new URLSearchParams({hours: $("history-range").value, group: $("history-group").value});
+    if ($("history-label").value) q.set("label", $("history-label").value);
+    return `/api/analytics?${q}`;
+  }
+  async function loadAnalytics() {
+    clearTimeout(analyticsTimer);
+    if ($("analytics-view").hidden) return;
+    try {
+      const response = await fetch(analyticsUrl(), {cache: "no-store"});
+      if (!response.ok) throw new Error(response.statusText);
+      analytics = await response.json();
+      renderAnalytics();
+    } catch {
+      $("history-count").textContent = "Analytics unavailable; retrying.";
     }
-    const max = Math.max(1, ...bins.map(bin => bin.count ? bin.sum / bin.count : 0));
+    analyticsTimer = setTimeout(loadAnalytics, 60000);
+  }
+  function coverageChip(label, part, whole, title, warnBelow = .5) {
+    const ratio = whole ? part / whole : 0;
+    const tone = !whole ? "" : ratio >= .9 ? "green" : ratio >= warnBelow ? "blue" : "amber";
+    return el("span", {class: `chip ${tone}`, title}, `${label} ${share(part, whole)}`);
+  }
+  function kpi(label, value, note) {
+    return el("div", {class: "stat"}, el("div", {class: "label"}, label), el("div", {class: "value"}, value), el("small", null, note));
+  }
+  function renderAnalytics() {
+    const a = analytics;
+    if (!a) return;
+    const select = $("history-label"), selected = select.value;
+    if (JSON.stringify(a.labels) !== JSON.stringify([...select.options].slice(1).map(o => o.value))) {
+      select.replaceChildren(el("option", {value: ""}, "All labels"), ...a.labels.map(l => el("option", {value: l}, l)));
+      select.value = a.labels.includes(selected) ? selected : "";
+    }
+    const c = a.coverage, s = a.summary;
+    $("history-count").textContent = `${c.events} completions · computed in ${Math.round(a.generated_in * 1000)} ms`;
+    $("coverage").replaceChildren(
+      el("span", {class: "label"}, "Data coverage"),
+      coverageChip("Measured usage", c.measured, c.events, "Completions with sampled CPU and memory use"),
+      coverageChip("Agent known", c.stamped + c.inferred, c.events,
+        `${c.stamped} stamped by the launcher, ${c.inferred} inferred from a T3 worktree path`),
+      coverageChip("Wait reasons", c.reasons, c.events, "Completions whose launcher recorded why it waited"),
+      el("span", {class: "chip quiet", title: "Heavy commands seen outside agent-run. Scans run only while a launcher is alive or --watch-bypasses runs."}, `${c.bypasses} bypasses logged`),
+      el("span", {class: "chip quiet", title: "Run agent-run --audit-transcripts to refresh"},
+        c.audit_generated ? `Transcript audit ${ago(c.audit_generated)}` : "No transcript audit"));
+    $("kpis").replaceChildren(
+      kpi("Runs", num(s.runs), `${num(s.failed)} failed (${share(s.failed, s.runs)})`),
+      kpi("Wait p50 / p90", ok(s.wait_p50) ? `${sampleDuration(s.wait_p50)} / ${sampleDuration(s.wait_p90)}` : "—", `max ${dur(s.wait_max)}`),
+      kpi("Total wait", hrs(s.wait_hours), "summed over all runs"),
+      kpi("Reserved core-h", num(s.reserved_core_hours), ok(s.efficiency) ? `measured runs used ${Math.round(s.efficiency * 100)}% on average` : "no measured runs"),
+      kpi("Above peak", hrs(s.trimmable_core_hours), "reserved beyond measured peak"),
+      kpi("Repeat failures", num(s.repeat_failures), `${hrs(s.repeat_core_hours)} reserved core-time`));
+    // Unrecorded wait is shown as text so it cannot drown out the known causes.
+    const known = a.reasons.filter(r => r.category !== "Unrecorded"), unknown = a.reasons.find(r => r.category === "Unrecorded");
+    const reasonTotal = known.reduce((t, r) => t + r.seconds, 0);
+    const maxReason = Math.max(1, ...known.map(r => r.seconds));
+    $("reason-chart").replaceChildren(...known.flatMap(r => [
+      chartRow(r.category, r.seconds / maxReason, `${hrs(r.seconds / 3600)} · ${share(r.seconds, reasonTotal)}`),
+      el("div", {class: "note"}, `${r.note} · ${r.runs} runs`)]),
+      ...(known.length ? [] : [el("div", {class: "empty"}, "No recorded wait reasons in this selection yet.")]),
+      unknown ? el("div", {class: "usage-line"}, `Not shown: ${hrs(unknown.seconds / 3600)} of wait without a recorded reason (${unknown.runs} runs from older launchers or re-attached tickets). Percentages are of recorded wait.`) : "");
+    $("reason-finding").replaceChildren(findingBox(a.reasons_finding) || "");
+    $("timeline").replaceChildren(timelinePlot(a.timeline, ["reserved", "used"], true));
+    $("waiting-plot").replaceChildren(timelinePlot(a.timeline, ["waiting"], false));
+    $("capacity-finding").replaceChildren(findingBox(a.capacity_finding) || "");
+    const maxIdle = Math.max(1e-9, ...a.idle_groups.map(g => g.trimmable_core_hours));
+    $("idle-chart").replaceChildren(...(a.idle_groups.length ? a.idle_groups.flatMap(g => [
+      chartRow(g.name, g.trimmable_core_hours / maxIdle, hrs(g.trimmable_core_hours)),
+      el("div", {class: "note"}, `reserves ${num(g.cores)} cores, peaks ${num(g.peak_cores)}`, g.suggested_flags ? " · suggest " : "",
+        g.suggested_flags ? el("code", {class: "mono"}, g.suggested_flags) : null)]) : [empty()]));
+    $("idle-finding").replaceChildren(findingBox(a.idle_finding) || "");
+    $("accuracy-chart").replaceChildren(...(c.measured ? a.exceeded.map(r =>
+      chartRow(r.resource, r.of ? r.over / r.of : 0, r.of ? `${r.over} / ${r.of}` : "—", true)) : [empty()]));
+    $("repeat-finding").replaceChildren(findingBox(a.repeat_finding) || "");
+    $("groups-count").textContent = a.groups_total;
+    $("groups").replaceChildren(...[groupTable(a.groups)].flat());
+    $("hygiene-finding").replaceChildren(findingBox(a.hygiene_finding) || "");
+    $("agents-count").textContent = a.agents_total;
+    $("harnesses").replaceChildren(...a.harnesses.map(h => el("span", {class: `chip agent ${h.harness}`, title: `${h.agents} agents · ${h.failed} failed · ${h.default_labels} default labels`},
+      icon("agent", "sm"), `${h.harness}: ${h.runs} runs · ${h.bypasses} bypasses · ${num(h.reserved_core_hours)} core-h`)));
+    $("agents").replaceChildren(...[agentTable(a.agents)].flat());
+    $("agents-finding").replaceChildren(findingBox(a.agents_finding) || "");
+    renderAudit(a.audit);
+    $("wait-heatmap").replaceChildren(c.events ? waitHeatmap(a.heatmap) : empty());
+  }
+  function sortable(headers, rows, key, current, onSort) {
+    return el("table", null, el("thead", null, el("tr", null, headers.map(([title, k, cls]) =>
+      el("th", {class: cls, "aria-sort": k && k === current ? "descending" : null},
+        k ? el("button", {type: "button", onclick: null, "data-key": k}, title) : title)))),
+      el("tbody", null, rows));
+  }
+  function wireSort(table, set) {
+    table.querySelectorAll("th button").forEach(b => b.addEventListener("click", () => { set(b.dataset.key); renderAnalytics(); }));
+    return table;
+  }
+  function groupTable(groups) {
+    if (!groups.length) return empty();
+    const [shown, more] = capped("groups", [...groups].sort((x, y) => (y[groupSort] ?? -1) - (x[groupSort] ?? -1)));
+    const rows = shown.map(g => el("tr", null,
+      el("td", {class: "grow"}, el("div", {class: "title"}, g.name), el("div", {class: "sub"},
+        `${num(g.cores)} cores · ${bytes(g.mem)} typical`, ok(g.peak_cores) ? ` · peak ${num(g.peak_cores)} cores, ${bytes(g.peak_rss)}` : "",
+        g.suggested_flags ? el("code", {class: "mono"}, g.suggested_flags) : null)),
+      el("td", {class: "num r"}, g.runs), el("td", {class: "num r"}, g.failed ? `${g.failed}` : "—"),
+      el("td", {class: "num r"}, sampleDuration(g.wait_p50)), el("td", {class: "num r"}, sampleDuration(g.wait_p90)),
+      el("td", {class: "num r hide-sm"}, dur(g.wait_max)), el("td", {class: "num r"}, hrs(g.wait_total / 3600)),
+      el("td", {class: "num r hide-sm"}, num(g.reserved_core_hours)), el("td", {class: "num r hide-sm"}, num(g.trimmable_core_hours))));
+    return [wireSort(sortable([["Group"], ["Runs", "runs", "r"], ["Failed", "failed", "r"], ["p50", "wait_p50", "r"], ["p90", "wait_p90", "r"],
+      ["Max", "wait_max", "r hide-sm"], ["Total wait", "wait_total", "r"], ["Core-h", "reserved_core_hours", "r hide-sm"], ["Above peak", "trimmable_core_hours", "r hide-sm"]],
+      rows, null, groupSort), k => groupSort = k), more || ""];
+  }
+  function ratio(v) {
+    if (!ok(v)) return el("span", {class: "faint"}, "—");
+    return el("span", {class: `ratio ${v > 1.05 ? "hi" : v < .35 ? "lo" : ""}`, title: v > 1.05 ? "Uses more than requested" : v < .35 ? "Requests far more than it uses" : null}, `${num(v)}×`);
+  }
+  function agentTable(agents) {
+    if (!agents.length) return empty();
+    const [shown, more] = capped("agents", [...agents].sort((x, y) => (y[agentSort] ?? -1) - (x[agentSort] ?? -1)));
+    const rows = shown.map(a => el("tr", null,
+      el("td", {class: "grow"}, el("div", {class: "title"}, a.title || (a.key === "unattributed" ? "Unattributed" : a.key.replace(/^(thread|session):/, "").slice(0, 36)),
+          a.harness ? el("span", {class: `chip agent ${a.harness}`}, a.harness) : null),
+        el("div", {class: "sub"}, a.source === "worktree" ? "inferred from worktree path" : a.source === "stamped" ? "stamped by launcher" : a.key === "unattributed" ? "no thread, session or unique worktree" : "from bypass log",
+          a.default_labels ? ` · ${a.default_labels} default labels` : "", a.exclusive_runs ? ` · ${a.exclusive_runs} exclusive runs` : "")),
+      el("td", {class: "num r"}, a.runs), el("td", {class: "num r"}, a.bypasses ? `${a.bypasses} (${share(a.bypasses, a.bypasses + a.runs)})` : "—"),
+      el("td", {class: "num r"}, a.failed ? `${a.failed}${a.repeat_failures ? ` · ${a.repeat_failures} repeat` : ""}` : "—"),
+      el("td", {class: "num r hide-sm"}, hrs(a.wait_hours)), el("td", {class: "num r"}, num(a.reserved_core_hours)),
+      el("td", {class: "num r hide-sm"}, ratio(a.cores_ratio)), el("td", {class: "num r hide-sm"}, ratio(a.mem_ratio)), el("td", {class: "num r hide-sm"}, ratio(a.time_ratio))));
+    return [wireSort(sortable([["Agent"], ["Runs", "runs", "r"], ["Bypasses", "bypasses", "r"], ["Failed", "failed", "r"],
+      ["Waited", "wait_hours", "r hide-sm"], ["Core-h", "reserved_core_hours", "r"], ["Cores", "cores_ratio", "r hide-sm"], ["Mem", "mem_ratio", "r hide-sm"], ["Time", "time_ratio", "r hide-sm"]],
+      rows, null, agentSort), k => agentSort = k), more || ""];
+  }
+  function renderAudit(audit) {
+    $("audit-section").hidden = !audit;
+    if (!audit) return;
+    $("audit-when").textContent = `${audit.sessions} sessions scanned ${ago(audit.generated)}`;
+    const t = audit.totals, max = Math.max(1, t.heavy);
+    $("audit").replaceChildren(
+      chartRow("Heavy commands run", t.heavy / max, num(t.heavy)),
+      chartRow("…through agent-run", t.queued / max, `${num(t.queued)} · ${share(t.queued, t.heavy)}`),
+      chartRow("…with explicit cores, memory and time", t.explicit / max, `${num(t.explicit)} · ${share(t.explicit, t.heavy)}`),
+      ...(audit.by_harness || []).map(h => el("div", {class: "usage-line"}, `${h.harness}: ${share(h.queued, h.heavy)} of ${h.heavy} heavy commands queued`)),
+      findingBox(audit.finding));
+  }
+  // One y axis in cores (or jobs); hover shows the bin's values.
+  function timelinePlot(tl, series, withBudget) {
+    const bins = tl.bins;
+    if (!bins.length) return empty();
+    const W = 900, H = 200, L = 36, R = 8, T = 8, B = 22;
+    const top = Math.max(1, ...bins.flatMap(b => series.map(k => b[k])), withBudget && ok(tl.total_cores) ? tl.total_cores : 0) * 1.08;
+    const x = i => L + (W - L - R) * (bins.length === 1 ? .5 : i / (bins.length - 1));
+    const y = v => T + (H - T - B) * (1 - v / top);
+    const ns = "http://www.w3.org/2000/svg";
+    const s = (tag, attrs) => { const e = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+    const svg = s("svg", {viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": series.join(" and ") + " over time"});
+    const grid = s("g", {class: "grid"});
+    const step = Math.pow(10, Math.floor(Math.log10(top / 2))), ticks = [];
+    for (let v = 0; v <= top; v += step * (top / step > 8 ? 2 : 1)) ticks.push(v);
+    for (const v of ticks) { grid.append(s("line", {x1: L, x2: W - R, y1: y(v), y2: y(v)})); const t = s("text", {x: L - 6, y: y(v) + 3, "text-anchor": "end"}); t.textContent = num(v); grid.append(t); }
+    const fmtTick = new Intl.DateTimeFormat(undefined, tl.width >= 86400 ? {month: "short", day: "numeric"} : {weekday: "short", hour: "2-digit"});
+    const every = Math.max(1, Math.ceil(bins.length / 7));
+    bins.forEach((b, i) => { if (i % every === 0) { const t = s("text", {x: x(i), y: H - 6, "text-anchor": "middle"}); t.textContent = fmtTick.format(new Date(b.t * 1000)); grid.append(t); } });
+    svg.append(grid);
+    const path = k => bins.map((b, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(b[k]).toFixed(1)}`).join("");
+    for (const k of series) {
+      const area = k !== "used";
+      svg.append(s("path", {class: k, d: area ? `${path(k)}L${x(bins.length - 1)},${y(0)}L${x(0)},${y(0)}Z` : path(k)}));
+    }
+    if (withBudget && ok(tl.total_cores)) svg.append(s("line", {class: "budget-line", x1: L, x2: W - R, y1: y(tl.total_cores), y2: y(tl.total_cores)}));
+    const cross = s("line", {class: "cross", y1: T, y2: H - B, x1: -10, x2: -10});
+    svg.append(cross);
+    const wrap = el("div", {class: "plot"}, svg);
+    const tip = el("div", {class: "tip", hidden: true});
+    wrap.append(tip);
+    const names = {reserved: "Reserved", used: "Used", waiting: "Waiting jobs"};
+    svg.addEventListener("pointermove", ev => {
+      const box = svg.getBoundingClientRect(), px = (ev.clientX - box.left) / box.width * W;
+      const i = Math.max(0, Math.min(bins.length - 1, Math.round((px - L) / (W - L - R) * (bins.length - 1))));
+      const b = bins[i];
+      cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i));
+      tip.hidden = false;
+      tip.replaceChildren(el("div", {class: "faint"}, new Date(b.t * 1000).toLocaleString()), ...series.map(k => el("div", null, `${names[k]}: ${num(b[k])}`)),
+        withBudget && b.measured_reserved ? el("div", {class: "faint"}, `measured jobs reserved ${num(b.measured_reserved)}`) : null);
+      const left = x(i) / W * box.width;
+      tip.style.left = `${Math.min(box.width - 160, left + 10)}px`; tip.style.top = "4px";
+    });
+    svg.addEventListener("pointerleave", () => { tip.hidden = true; cross.setAttribute("x1", -10); cross.setAttribute("x2", -10); });
+    return wrap;
+  }
+  function waitHeatmap(heat) {
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const max = Math.max(1, ...heat.map(([sum, count]) => count ? sum / count : 0));
     const headers = Array.from({length: 24}, (_, hour) =>
       el("th", {scope: "col", "aria-label": `${hour}:00 UTC`}, hour % 3 ? "" : String(hour)));
     const body = days.map((day, i) => el("tr", null, el("th", {scope: "row"}, day),
-      bins.slice(i * 24, (i + 1) * 24).map((bin, hour) => {
-        const mean = bin.count ? bin.sum / bin.count : 0;
-        const title = `${day} ${hour}:00 UTC · ${bin.count ? sampleDuration(mean) + " mean wait · " + bin.count + " runs" : "No samples"}`;
-        return el("td", {title, "aria-label": title, "data-sampled": bin.count ? "" : null,
+      heat.slice(i * 24, (i + 1) * 24).map(([sum, count], hour) => {
+        const mean = count ? sum / count : 0;
+        const title = `${day} ${hour}:00 UTC · ${count ? sampleDuration(mean) + " mean wait · " + count + " runs" : "No samples"}`;
+        return el("td", {title, "aria-label": title, "data-sampled": count ? "" : null,
           style: `--intensity:${Math.round(mean / max * 100)}%`});
       })));
     return el("table", {"aria-label": "Mean queue wait by completion time"},
@@ -519,12 +746,13 @@
     $("analytics-view").hidden = !active;
     $("queue-tab").setAttribute("aria-pressed", String(!active));
     $("analytics-tab").setAttribute("aria-pressed", String(active));
-    if (active) renderAnalytics();
+    if (active) loadAnalytics(); else clearTimeout(analyticsTimer);
+    history.replaceState(null, "", active ? "#analytics" : location.pathname);
   }
+  if (location.hash === "#analytics") setAnalytics(true);
   $("queue-tab").addEventListener("click", () => setAnalytics(false));
   $("analytics-tab").addEventListener("click", () => setAnalytics(true));
-  $("history-range").addEventListener("change", renderAnalytics);
-  $("history-label").addEventListener("change", renderAnalytics);
+  for (const id of ["history-range", "history-label", "history-group"]) $(id).addEventListener("change", loadAnalytics);
 
   function renderRecent() {
     const more = $("recent-more");
@@ -597,8 +825,6 @@
       $("waiting").replaceChildren(...waiting(d.waiting, "Queue is clear."));
       lastRecent = d.recent;
       renderRecent();
-      history = d.history || [];
-      if (!$("analytics-view").hidden) renderAnalytics();
       $("unmanaged").replaceChildren(
         processes("By CPU", "cpu", d.unmanaged.cpu, p => p.cpu_percent || 0,
           d.unmanaged.cpu_sampled ? "No CPU activity measured." : "Waiting for the next CPU sample."),

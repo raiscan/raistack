@@ -174,6 +174,7 @@ class Budget:
     reattach: bool = True
     ticket_offline_pause: bool = True
     log_bypasses: bool = True
+    log_agents: bool = True
     connectivity_targets: tuple = network.TARGETS
 
     def allows(self, job):
@@ -211,7 +212,7 @@ def budget_for(config, host, gpu=None):
     unknown = config.keys() - {
         "reserve_cores", "reserve_mem", "max_cores", "max_mem", "aging_seconds", "maven_repos",
         "gpu", "reserve_vram", "max_vram", "ticket_seconds", "reattach",
-        "ticket_offline_pause", "connectivity_targets", "log_bypasses",
+        "ticket_offline_pause", "connectivity_targets", "log_bypasses", "log_agents",
     }
     if unknown:
         raise ValueError(f"Unknown config keys: {', '.join(sorted(unknown))}")
@@ -238,7 +239,7 @@ def budget_for(config, host, gpu=None):
     mem = min(total_mem - reserve_mem, size("max_mem", str(total_mem)))
     if cores <= 0 or mem <= 0:
         raise ValueError("Desktop reserves leave no capacity for agent-run")
-    flags = {key: config.get(key, True) for key in ("reattach", "ticket_offline_pause", "log_bypasses")}
+    flags = {key: config.get(key, True) for key in ("reattach", "ticket_offline_pause", "log_bypasses", "log_agents")}
     for key, value in flags.items():
         if type(value) is not bool:
             raise ValueError(f"{key} must be true or false")
@@ -350,6 +351,55 @@ def select(waiting, running, budget, now, has_slot, turn):
         if should_drain(job, running, budget, now):
             break
     return None
+
+
+def admission_reasons(waiting, running, budget, now, complete):
+    has_slot = len(running) < SLOTS
+    turn = exclusive_turn(waiting, running, budget) if budget and complete else (None, None)
+    selected = select(waiting, running, budget, now, has_slot, turn) if budget and complete else None
+    cores, mem, vram = headroom(running, budget) if budget else (0, 0, 0)
+    retrying_cpu = budget and complete and cpu_retry(waiting, running, budget, now)
+    draining = False
+    earlier_ready = False
+    for position, job in enumerate(waiting, 1):
+        if not budget or not complete:
+            reason = "Admission unknown"
+        elif not budget.allows(job):
+            reason = "Exceeds machine budget"
+        elif conflict := exclusive_wait_reason(job, running, turn):
+            reason = conflict
+            draining = draining or should_drain(job, running, budget, now)
+        elif not has_slot:
+            reason = "All lease slots occupied"
+        elif retrying_cpu:
+            reason = "Refreshing CPU after queue drained"
+        elif earlier_ready:
+            reason = "Earlier waiter can start"
+        elif draining:
+            reason = "Draining for aged waiter"
+        elif selected == job["id"]:
+            reason = "Ready in this snapshot"
+            earlier_ready = True
+        else:
+            limits = []
+            if job["cores"] > cores:
+                if budget.cpu_signal == "sampling":
+                    limits.append("Sampling CPU")
+                elif job["cores"] > budget.live_cores:
+                    limits.append("Live CPU usage" if budget.cpu_signal == "short window" else "Live CPU load")
+                else:
+                    limits.append("Reserved CPU capacity")
+            if job["mem"] > mem:
+                limits.append("Live memory headroom" if job["mem"] > budget.live_mem
+                              else "Reserved memory capacity")
+            if job["vram"] and job["vram"] > vram:
+                limits.append("Live VRAM headroom" if job["vram"] > budget.live_vram
+                              else "Reserved VRAM capacity")
+            if conflict := gpu_conflict(job, running):
+                limits.append(conflict)
+            reason = " · ".join(limits)
+            draining = should_drain(job, running, budget, now)
+        job.update(position=position, admission=reason)
 
 
 def acquire(stream):
@@ -491,6 +541,7 @@ class Queue:
     def admission(self, job, signals, keyed=False):
         waiter = None
         lease = None
+        blocked = None  # (since, reason) for this launcher's last poll
         try:
             notice = 0
             while not signals.pending:
@@ -503,6 +554,11 @@ class Queue:
                         from agent_run_bypass import scan_in_background
 
                         scan_in_background(self.root)
+                    if waiter is None and budget.log_agents and "agent" not in job:
+                        from agent_run_bypass import agent_identity
+
+                        if identity := agent_identity():
+                            job["agent"] = identity
                     if waiter is None and "key" in job:
                         if not budget.ticket_seconds or not (budget.reattach or keyed):
                             del job["key"]
@@ -541,6 +597,14 @@ class Queue:
                         if next_claim is not None:
                             drain.symlink_to(next_claim)
                     selected = select(waiting, running, budget, now, free is not None, turn)
+                    if blocked is not None:
+                        reasons = job.setdefault("wait_reasons", {})
+                        reasons[blocked[1]] = round(reasons.get(blocked[1], 0) + now - blocked[0], 3)
+                    if selected != job["id"]:
+                        # Attribute the time until the next poll to what blocks this job now.
+                        admission_reasons(waiting, running, budget, now, True)
+                        mine = next(candidate for candidate in waiting if candidate["id"] == job["id"])
+                        blocked = (now, mine["admission"] or "Unknown")
                     if selected == job["id"] and not signals.pending:
                         lease = free.open("a+")
                         if not acquire(lease):
@@ -847,7 +911,7 @@ def main(argv=None):
         "[--est 10m] [--label LABEL] [--key KEY] [--java-cores] -- COMMAND ...\n"
         "       %(prog)s --suggest --label LABEL [-- COMMAND ...]\n"
         "       %(prog)s --status | --stats | --bypasses | --watch-bypasses | --dashboard [--port N]"
-        " | --update"))
+        " | --audit-transcripts | --update"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="show running and waiting jobs")
     mode.add_argument("--stats", action="store_true", help="summarize completed-job telemetry")
@@ -856,6 +920,8 @@ def main(argv=None):
     mode.add_argument("--watch-bypasses", action="store_true",
                       help="scan for heavy work outside the queue until stopped")
     mode.add_argument("--suggest", action="store_true", help="recommend reservations from recent runs")
+    mode.add_argument("--audit-transcripts", action="store_true",
+                      help="count heavy commands agents ran with and without agent-run (last 30 days)")
     mode.add_argument("--dashboard", action="store_true", help="serve the local read-only dashboard")
     mode.add_argument("--update", action="store_true", help="fast-forward this installation's Git checkout")
     parser.add_argument("--port", type=int, help="dashboard port (default: 8767)")
@@ -875,7 +941,7 @@ def main(argv=None):
     args = parser.parse_args(argv[:split])
     command = argv[split + 1:]
     observation = (args.status or args.stats or args.dashboard or args.update or args.suggest
-                   or args.bypasses or args.watch_bypasses)
+                   or args.bypasses or args.watch_bypasses or args.audit_transcripts)
     if args.port is not None and (not args.dashboard or not 0 <= args.port <= 65535):
         parser.error("--port requires --dashboard and must be between 0 and 65535")
     reservations = (args.java_cores or args.gpu_exclusive or args.exclusive or any(
@@ -893,6 +959,10 @@ def main(argv=None):
         if args.update:
             return update()
         state = state_path()
+        if args.audit_transcripts:
+            from agent_run_audit import main as audit
+
+            return audit(state)
         if args.bypasses or args.watch_bypasses:
             from agent_run_bypass import show, watch
 

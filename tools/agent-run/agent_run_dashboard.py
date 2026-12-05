@@ -10,10 +10,11 @@ import re
 import stat
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
-from agent_run import (SLOTS, budget_for, configured_gpu, cpu_budget, cpu_retry, display_command, exclusive_claim,
-                       exclusive_turn, exclusive_wait_reason, gpu_conflict, headroom,
-                       host_resources, ordered_waiters, request_flags, select, should_drain)
+from agent_run import (SLOTS, admission_reasons, budget_for, configured_gpu, cpu_budget, display_command,
+                       exclusive_claim, host_resources, ordered_waiters, request_flags)
+from agent_run_analytics import Analytics
 from agent_run_cpu import measure_cpu
 from agent_run_usage import TICKS_PER_SECOND, accuracy, process_rows, process_tree, recommend
 
@@ -294,55 +295,6 @@ def agent_jobs(paths, locks, processes, warnings, now, *, running, previous=None
     return rows, complete
 
 
-def admission_reasons(waiting, running, budget, now, complete):
-    has_slot = len(running) < SLOTS
-    turn = exclusive_turn(waiting, running, budget) if budget and complete else (None, None)
-    selected = select(waiting, running, budget, now, has_slot, turn) if budget and complete else None
-    cores, mem, vram = headroom(running, budget) if budget else (0, 0, 0)
-    retrying_cpu = budget and complete and cpu_retry(waiting, running, budget, now)
-    draining = False
-    earlier_ready = False
-    for position, job in enumerate(waiting, 1):
-        if not budget or not complete:
-            reason = "Admission unknown"
-        elif not budget.allows(job):
-            reason = "Exceeds machine budget"
-        elif conflict := exclusive_wait_reason(job, running, turn):
-            reason = conflict
-            draining = draining or should_drain(job, running, budget, now)
-        elif not has_slot:
-            reason = "All lease slots occupied"
-        elif retrying_cpu:
-            reason = "Refreshing CPU after queue drained"
-        elif earlier_ready:
-            reason = "Earlier waiter can start"
-        elif draining:
-            reason = "Draining for aged waiter"
-        elif selected == job["id"]:
-            reason = "Ready in this snapshot"
-            earlier_ready = True
-        else:
-            limits = []
-            if job["cores"] > cores:
-                if budget.cpu_signal == "sampling":
-                    limits.append("Sampling CPU")
-                elif job["cores"] > budget.live_cores:
-                    limits.append("Live CPU usage" if budget.cpu_signal == "short window" else "Live CPU load")
-                else:
-                    limits.append("Reserved CPU capacity")
-            if job["mem"] > mem:
-                limits.append("Live memory headroom" if job["mem"] > budget.live_mem
-                              else "Reserved memory capacity")
-            if job["vram"] and job["vram"] > vram:
-                limits.append("Live VRAM headroom" if job["vram"] > budget.live_vram
-                              else "Reserved VRAM capacity")
-            if conflict := gpu_conflict(job, running):
-                limits.append(conflict)
-            reason = " · ".join(limits)
-            draining = should_drain(job, running, budget, now)
-        job.update(position=position, admission=reason)
-
-
 def completion_usage(event):
     measured = event.get("usage")
     if not isinstance(measured, dict):
@@ -547,7 +499,18 @@ class Snapshot:
         )
 
 
-def make_server(source, port=DEFAULT_PORT):
+def analytics_query(query):
+    """Validate the Analytics tab's filters."""
+    params = parse_qs(query, max_num_fields=8)
+    hours = params.get("hours", ["168"])[0]
+    group = params.get("group", ["label"])[0]
+    label = params.get("label", [""])[0][:1024] or None
+    if not hours.isdigit() or int(hours) > 24 * 3660 or group not in ("label", "command"):
+        raise ValueError("Bad analytics query")
+    return dict(hours_back=int(hours), label=label, group=group)
+
+
+def make_server(source, port=DEFAULT_PORT, analytics=None):
     page = Path(__file__).with_name("dashboard.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -566,11 +529,21 @@ def make_server(source, port=DEFAULT_PORT):
             if hosts != [f"127.0.0.1:{self.server.server_port}"]:
                 self.send_error(403, "Use the dashboard's loopback URL")
                 return
+            url = urlsplit(self.path)
             if self.path == "/":
                 media, body = "text/html", page
             elif self.path == "/api/status":
                 media = "application/json"
                 body = json.dumps(source(), allow_nan=False).encode("utf-8")
+            elif url.path == "/api/analytics" and analytics is not None:
+                try:
+                    query = analytics_query(url.query)
+                except ValueError:
+                    self.send_error(400)
+                    return
+                machine = source().get("machine", {})  # Cached; supplies the core budget.
+                media = "application/json"
+                body = json.dumps(analytics(total_cores=machine.get("cores"), **query), allow_nan=False).encode("utf-8")
             else:
                 self.send_error(404)
                 return
@@ -593,7 +566,7 @@ def make_server(source, port=DEFAULT_PORT):
 
 
 def serve(state, port):
-    with make_server(Snapshot(state), port) as server:
+    with make_server(Snapshot(state), port, Analytics(state)) as server:
         print(f"Agent Run Dashboard: http://127.0.0.1:{server.server_port}/", flush=True)
         try:
             server.serve_forever()

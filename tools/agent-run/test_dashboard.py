@@ -295,7 +295,11 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(repo_data["waiting"][0]["admission"], "memory")
 
     def test_http_endpoints_and_loopback_host_check(self):
-        server = dashboard.make_server(self.source, 0)
+        (self.state / "telemetry.jsonl").write_text(json.dumps(dict(
+            label="done", cwd="/example/repo", cores=2, mem=GIB, estimate=60, exit_code=0,
+            wait_seconds=5, hold_seconds=10, time=time.time() - 60)) + "\n")
+        analytics = dashboard.Analytics(self.state, threads=dashboard.Analytics(self.state).threads)
+        server = dashboard.make_server(self.source, 0, analytics)
         with server:
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
@@ -312,8 +316,13 @@ class DashboardTests(unittest.TestCase):
                     self.assertEqual(response.headers.get_content_type(), "application/json")
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     self.assertIn("machine", json.load(response))
+                with urlopen(url + "/api/analytics?hours=24&group=command", timeout=3) as response:
+                    result = json.load(response)
+                    self.assertEqual(result["summary"]["runs"], 1)
+                    self.assertEqual(result["groups"][0]["name"], "?")
                 for route, headers, code in [
-                    ("/missing", {}, 404), ("/api/status", {"Host": "other.invalid"}, 403)
+                    ("/missing", {}, 404), ("/api/status", {"Host": "other.invalid"}, 403),
+                    ("/api/analytics?hours=soon", {}, 400), ("/api/analytics?group=agent", {}, 400),
                 ]:
                     with self.assertRaises(HTTPError) as error:
                         urlopen(Request(url + route, headers=headers), timeout=3)
