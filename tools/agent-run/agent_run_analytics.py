@@ -14,11 +14,11 @@ import sqlite3
 import threading
 import time
 
-from agent_run import request_flags
+from agent_run import TELEMETRY, request_flags
+from agent_run_bypass import LOG_NAME as BYPASSES
+import agent_run_logs as logs
 from agent_run_usage import recommend
 
-TELEMETRY_BYTES = 64 << 20
-BYPASS_BYTES = 1 << 20
 AUDIT_NAME = "transcript-audit.json"
 T3_STATE = Path.home() / ".t3/userdata/statev2.sqlite"
 TOP_ROWS = 40
@@ -82,27 +82,6 @@ def finite(value, minimum=0):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= minimum else None
 
 
-def tail_records(path, limit):
-    try:
-        with open(path, "rb") as stream:
-            size = stream.seek(0, 2)
-            stream.seek(max(0, size - limit))
-            data = stream.read()
-    except FileNotFoundError:
-        return []
-    if size > limit:
-        data = data.partition(b"\n")[2]
-    rows = []
-    for line in data.splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue  # A killed writer can leave a partial record.
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
-
-
 def clean(event):
     """Keep events whose timing fields are usable, with derived wall-clock bounds."""
     wait, hold, when = (finite(event.get(key)) for key in ("wait_seconds", "hold_seconds", "time"))
@@ -126,9 +105,10 @@ def clean(event):
     )
 
 
-def load(state):
-    events = [row for row in map(clean, tail_records(state / "telemetry.jsonl", TELEMETRY_BYTES)) if row]
-    bypasses = tail_records(state / "bypasses.jsonl", BYPASS_BYTES)
+def load(state, since=None):
+    """Telemetry and bypass records from every segment that can hold records after ``since``."""
+    events = [row for row in map(clean, logs.records(state, TELEMETRY, since)) if row]
+    bypasses = list(logs.records(state, BYPASSES, since))
     try:
         audit = json.loads((state / AUDIT_NAME).read_text())
         audit = audit if isinstance(audit, dict) else None
@@ -143,6 +123,11 @@ class Threads:
     def __init__(self, path=T3_STATE):
         self.path, self.mtime, self.titles, self.worktrees, self.providers = path, None, {}, {}, {}
         self.roots = set()
+
+    def full_id(self, prefix):
+        """The one known thread id starting with a truncated id, else the id as given."""
+        matches = [thread for thread in self.titles if thread.startswith(prefix)]
+        return matches[0] if len(matches) == 1 else prefix
 
     def refresh(self):
         try:
@@ -464,6 +449,8 @@ def analyze(events, bypasses, now, *, hours_back=168, label=None, group="label",
         harness = next((who[id(e)].get("harness") for e in jobs if who[id(e)].get("harness")), None) or \
             next((b.get("harness") for b in skipped if b.get("harness")), None)
         thread = sample.get("thread")
+        if thread and thread not in names and len(thread) == 96:  # Launchers once cut ids at 96 characters.
+            thread = threads.full_id(thread) if threads else thread
         title = names.get(thread) or next((b.get("title") for b in skipped if b.get("title")), None)
         got = [e for e in jobs if e["usage"]]
         agents.append(dict(
@@ -548,8 +535,8 @@ class Analytics:
         self.lock = threading.Lock()  # Threaded HTTP handlers share the cache.
 
     def signature(self):
-        parts = []
-        for name in ("telemetry.jsonl", "bypasses.jsonl", AUDIT_NAME):
+        parts = [tuple(path.name for path in logs.segments(self.state, name)) for name in (TELEMETRY, BYPASSES)]
+        for name in (TELEMETRY, BYPASSES, AUDIT_NAME):
             try:
                 info = (self.state / name).stat()
                 parts.append((info.st_size, info.st_mtime_ns))
@@ -567,7 +554,7 @@ class Analytics:
         hit = self.cache.get(key)
         if hit and hit[0] == signature and now - hit[1] < self.ttl:
             return hit[2]
-        events, bypasses, audit = load(self.state)
+        events, bypasses, audit = load(self.state, now - hours_back * 3600 if hours_back else None)
         result = analyze(events, bypasses, now, hours_back=hours_back, label=label, group=group,
                          threads=self.threads.refresh(), audit=audit, total_cores=total_cores)
         result["generated_in"] = round(time.time() - now, 3)

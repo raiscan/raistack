@@ -143,6 +143,13 @@ summarizes completed wait/hold times and counts machine-exclusive completions
 and nonzero exits from `telemetry.jsonl`. A launcher killed before completion
 cannot write a completion event.
 
+Telemetry is kept indefinitely. Once `telemetry.jsonl` passes 16 MiB the
+launcher that crossed it renames it to `telemetry-<ns>.jsonl` and
+gzip-compresses that segment to `telemetry-<ns>.jsonl.gz` (about 5× smaller),
+all owner-only. `--stats`, `--suggest`, and the Analytics tab read every
+segment; the Analytics tab skips segments last written before its window.
+Delete old segments by hand to drop history.
+
 ## Re-attaching after a caller stops
 
 Agent tools stop long commands: a time limit, an interrupt, or the end of a
@@ -201,8 +208,9 @@ environments. Why is best effort, up to 160 characters: the description of
 the matching Bash call in a Claude Code transcript, or the assistant text
 before the matching call in the Codex thread log. Antigravity and Grok keep
 no readable tool-call records here, so their entries have no why. The log is
-`bypasses.jsonl` in the state directory, owner-only, and trimmed to its
-newer half past 512 KiB. Nothing leaves the machine. View it with
+`bypasses.jsonl` in the state directory, owner-only, and kept indefinitely
+in gzip-compressed `bypasses-<ns>.jsonl.gz` segments of 4 MiB each, like
+telemetry. Nothing leaves the machine. View it with
 `agent-run --bypasses`. Set `log_bypasses` to `false` to stop launchers
 scanning.
 
@@ -314,6 +322,14 @@ through agent-run and how many of those gave `--cores`, `--mem`, and `--est`,
 and writes an owner-only `transcript-audit.json` summary with sanitized
 command shapes. The Analytics tab shows the latest summary. Run it through the
 queue; it reads many gigabytes of transcripts.
+
+A single `javac`, `java -jar`, or `ffmpeg` call that the transcript shows
+finishing within 30 seconds counts as a short exempt run, not unqueued work.
+A call that also runs other heavy steps is not exempt. Exemptable calls that
+ran longer, or in the background where the transcript cannot time them, count
+as unqueued and as overruns. The Short-run exemption panel lists exempt runs
+and overruns by week, with the commands that overran most, so a rising
+overrun share shows when to narrow the exemption.
 
 Running agent-run jobs show CPU cores used since the previous refresh and
 current summed process-tree RSS alongside their reservations. CPU needs two

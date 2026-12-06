@@ -1,5 +1,6 @@
 """Read-only Linux snapshots for the local agent-run dashboard."""
 
+from collections import deque
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -12,9 +13,10 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from agent_run import (SLOTS, admission_reasons, budget_for, configured_gpu, cpu_budget, display_command,
+from agent_run import (SLOTS, TELEMETRY, admission_reasons, budget_for, configured_gpu, cpu_budget, display_command,
                        exclusive_claim, host_resources, ordered_waiters, request_flags)
 from agent_run_analytics import Analytics
+import agent_run_logs as logs
 from agent_run_cpu import measure_cpu
 from agent_run_usage import TICKS_PER_SECOND, accuracy, process_rows, process_tree, recommend
 
@@ -311,16 +313,37 @@ def completion_usage(event):
                 suggested_flags=request_flags(recommend(usage, requested["vram"])))
 
 
+segment_tail = [None, []]  # (path, mtime), newest lines of the latest archived segment.
+
+
+def previous_lines(state):
+    """The end of the newest compressed telemetry segment, for the moments after a rotation."""
+    found = logs.segments(state, TELEMETRY)
+    if not found:
+        return []
+    try:
+        key = (found[-1], found[-1].stat().st_mtime_ns)
+        if segment_tail[0] != key:
+            with logs.open_text(found[-1]) as stream:
+                segment_tail[:] = [key, [line.encode() for line in deque(stream, maxlen=HISTORY_ROWS * 4)]]
+    except (OSError, EOFError, UnicodeDecodeError):
+        return []
+    return segment_tail[1]
+
+
 def completion_history(state, warnings):
     try:
-        data, _ = read_file(state / "telemetry.jsonl", limit=HISTORY_BYTES, tail=True)
+        data, _ = read_file(state / TELEMETRY, limit=HISTORY_BYTES, tail=True)
     except FileNotFoundError:
-        return []
+        data = b""
     except (OSError, ValueError):
         warnings.append("Recent completions could not be read.")
         return []
+    lines = data.splitlines()
+    if len(lines) < HISTORY_ROWS:
+        lines = previous_lines(state) + lines
     history = []
-    for line in reversed(data.splitlines()):
+    for line in reversed(lines):
         try:
             event = object_record(line)
         except (ValueError, RecursionError):

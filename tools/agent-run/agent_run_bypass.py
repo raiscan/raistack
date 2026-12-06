@@ -12,6 +12,7 @@ description in Claude Code, or the assistant text before the matching call in
 Codex. Records stay in an owner-only, size-bounded file in the state
 directory and never leave the machine.
 """
+from collections import deque
 from datetime import datetime
 import fcntl
 import json
@@ -22,12 +23,14 @@ import sys
 import threading
 import time
 
+import agent_run_logs as logs
 from agent_run_usage import TICKS_PER_SECOND, process_rows
 
 LOG_NAME = "bypasses.jsonl"
 LOCK_NAME = "bypass-scan.lock"
-MAX_BYTES = 512 << 10
+SEGMENT_BYTES = 4 << 20  # Live log size that starts a new compressed segment.
 WHY_CHARS = 160
+IDENTITY_CHARS = 256  # T3 delegated-task thread ids run past 100 characters.
 TAIL_BYTES = 256 << 10
 HEAVY_CORES = .9  # A busy single-threaded job, allowing for tick rounding.
 HEAVY_RSS = 1 << 30
@@ -88,7 +91,7 @@ def agent_identity(proc=Path("/proc"), pid=None, environ=None):
             break
     session = environ.get(SESSION_TAGS.get(harness, ""))
     found = dict(harness=harness, thread=environ.get("T3CODE_THREAD_ID"), session=session)
-    return {key: value[:96] for key, value in found.items() if value}
+    return {key: value[:IDENTITY_CHARS] for key, value in found.items() if value}
 
 
 def excerpt(text):
@@ -178,7 +181,7 @@ class Scanner:
         self.root, self.proc = root, proc
         self.previous, self.sampled = process_rows(proc), time.monotonic()
         self.boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
-        self.seen = {(row.get("pid"), row.get("start")) for row in records(root)}
+        self.seen = {(row.get("pid"), row.get("start")) for row in records(root, since=self.boot)}
 
     def step(self):
         rows, now = process_rows(self.proc), time.monotonic()
@@ -271,31 +274,28 @@ class Scanner:
 
 def append(root, record):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(root / LOG_NAME, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "r+b") as log:
-        fcntl.flock(log, fcntl.LOCK_EX)
-        size = os.fstat(log.fileno()).st_size
-        if size > MAX_BYTES:
-            log.seek(size - MAX_BYTES // 2)  # Keep the newer half from a record boundary.
-            kept = log.read().split(b"\n", 1)[-1]
-            log.seek(0)
-            log.truncate()
-            log.write(kept)
-        log.write((json.dumps(record, ensure_ascii=True) + "\n").encode("ascii"))
+    while True:
+        fd = os.open(root / LOG_NAME, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "r+b") as log:
+            fcntl.flock(log, fcntl.LOCK_EX)
+            try:
+                current = os.stat(root / LOG_NAME).st_ino == os.fstat(log.fileno()).st_ino
+            except FileNotFoundError:
+                current = False
+            if not current:
+                continue  # Another writer rotated the log while this one waited.
+            log.write((json.dumps(record, ensure_ascii=True) + "\n").encode("ascii"))
+            rotated = logs.rotate(root, LOG_NAME, os.fstat(log.fileno()).st_size, SEGMENT_BYTES)
+        break
+    if rotated:
+        try:
+            logs.compress(root, LOG_NAME)
+        except OSError:
+            pass  # The segment stays readable uncompressed; the next rotation retries.
 
 
-def records(root):
-    try:
-        with open(root / LOG_NAME) as log:
-            for line in log:
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(item, dict):
-                    yield item
-    except FileNotFoundError:
-        return
+def records(root, since=None):
+    yield from logs.records(root, LOG_NAME, since)
 
 
 def watch(root, interval=1.0, stop=None):
@@ -328,7 +328,7 @@ def scan_in_background(root):
 
 
 def show(root, limit=50, out=sys.stdout):
-    rows = list(records(root))[-limit:]
+    rows = list(deque(records(root), maxlen=limit))
     if not rows:
         print("No heavy work outside agent-run has been logged.", file=out)
         return 0

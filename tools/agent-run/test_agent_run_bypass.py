@@ -132,16 +132,19 @@ class BypassScanTests(unittest.TestCase):
         bypass.append(self.state, found[0])
         self.assertEqual(self.scan(), [])  # Already logged.
 
-    def test_log_is_owner_only_and_bounded(self):
-        with patch("agent_run_bypass.MAX_BYTES", 2000):
+    def test_log_is_owner_only_and_kept_in_compressed_segments(self):
+        with patch("agent_run_bypass.SEGMENT_BYTES", 2000):
             for index in range(100):
                 bypass.append(self.state, dict(time=index, command="mvn", why="x" * 50))
         path = self.state / bypass.LOG_NAME
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        segments = sorted(self.state.glob("bypasses-*.jsonl.gz"))
+        self.assertGreater(len(segments), 2)
+        self.assertEqual(list(self.state.glob("bypasses-*.jsonl")), [])
+        for file in (path, *segments):
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
         self.assertLess(path.stat().st_size, 2200)
         rows = list(bypass.records(self.state))
-        self.assertEqual(rows[-1]["time"], 99)
-        self.assertEqual([row["time"] for row in rows], sorted(row["time"] for row in rows))
+        self.assertEqual([row["time"] for row in rows], list(range(100)))
 
     def test_cli_shows_records(self):
         bypass.append(self.state, dict(started=time.time(), harness="codex", session="th1", command="cargo bench",

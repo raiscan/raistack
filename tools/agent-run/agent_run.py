@@ -16,11 +16,14 @@ import tempfile
 import time
 
 from agent_run_cpu import mark_running, measure_cpu
+import agent_run_logs as logs
 import agent_run_net as network
 from agent_run_usage import UsageSampler, accuracy, recommend
 
 GIB = 1 << 30
 SLOTS = 64
+TELEMETRY = "telemetry.jsonl"
+TELEMETRY_SEGMENT = 16 << 20  # Live log size that starts a new compressed segment.
 POLL_SECONDS = .25
 SUGGEST_RUNS = 5
 LEASE_ENV = "AGENT_RUN_LEASE_FD"
@@ -705,25 +708,22 @@ class Queue:
         event = dict(job, time=time.time(), exit_code=code,
                      wait_seconds=job["started"] - job["queued"],
                      hold_seconds=time.monotonic() - job["started"])
-        with self.gate(), (self.root / "telemetry.jsonl").open("a+b") as log:
-            if log.tell():
-                log.seek(-1, os.SEEK_END)
-                if log.read(1) != b"\n":
-                    log.write(b"\n")  # Isolate a previous interrupted write.
-            log.write((json.dumps(event) + "\n").encode("ascii"))
+        with self.gate():
+            with (self.root / TELEMETRY).open("a+b") as log:
+                if log.tell():
+                    log.seek(-1, os.SEEK_END)
+                    if log.read(1) != b"\n":
+                        log.write(b"\n")  # Isolate a previous interrupted write.
+                log.write((json.dumps(event) + "\n").encode("ascii"))
+                rotated = logs.rotate(self.root, TELEMETRY, log.tell(), TELEMETRY_SEGMENT)
+        if rotated:
+            try:
+                logs.compress(self.root, TELEMETRY)
+            except OSError:
+                pass  # The segment stays readable uncompressed; the next rotation retries.
 
     def events(self):
-        try:
-            with (self.root / "telemetry.jsonl").open() as log:
-                for line in log:
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue  # A killed writer can leave a partial record.
-                    if isinstance(event, dict):
-                        yield event
-        except FileNotFoundError:
-            pass
+        yield from logs.records(self.root, TELEMETRY)
 
     def stats(self):
         count = failures = exclusive = 0
