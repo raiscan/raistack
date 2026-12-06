@@ -149,6 +149,7 @@
   .tabs button, .filters select { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: var(--panel); color: var(--ink) }
   .tabs button { cursor: pointer }
   .tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650 }
+  #exempt .pad { padding: 6px 14px 4px }
   .usage-line { margin-top: 5px; color: var(--muted); font-size: 11.5px }
   .usage-line .chip { margin-right: 5px }
   .usage-line code { color: var(--ink); overflow-wrap: anywhere }
@@ -343,6 +344,10 @@
     <section id="audit-section" hidden>
       <div class="head"><svg class="i"><use href="#i-term"/></svg><h2>Transcript audit</h2><span class="hint" id="audit-when"></span></div>
       <div class="card chart funnel" id="audit"></div>
+    </section>
+    <section id="exempt-section" hidden>
+      <div class="head"><svg class="i"><use href="#i-term"/></svg><h2>Short-run exemption</h2><span class="hint">Weekly, from the transcript audit</span></div>
+      <div class="card table" id="exempt"></div>
     </section>
     <article class="card chart heatmap"><h3>When jobs waited longest</h3><p>Mean queue wait by completion day and hour, UTC. Grey cells have no samples.</p><div id="wait-heatmap"></div></article>
   </section>
@@ -671,15 +676,28 @@
   }
   function renderAudit(audit) {
     $("audit-section").hidden = !audit;
+    $("exempt-section").hidden = true;
     if (!audit) return;
     $("audit-when").textContent = `${audit.sessions} sessions scanned ${ago(audit.generated)}`;
-    const t = audit.totals, max = Math.max(1, t.heavy);
+    const t = audit.totals, max = Math.max(1, t.heavy), exempt = t.exempt || 0, due = t.heavy - exempt;
+    const limit = audit.short_seconds || 30, weeks = (audit.weeks || []).slice(-8);
     $("audit").replaceChildren(
       chartRow("Heavy commands run", t.heavy / max, num(t.heavy)),
-      chartRow("…through agent-run", t.queued / max, `${num(t.queued)} · ${share(t.queued, t.heavy)}`),
-      chartRow("…with explicit cores, memory and time", t.explicit / max, `${num(t.explicit)} · ${share(t.explicit, t.heavy)}`),
-      ...(audit.by_harness || []).map(h => el("div", {class: "usage-line"}, `${h.harness}: ${share(h.queued, h.heavy)} of ${h.heavy} heavy commands queued`)),
+      chartRow(`…short exempt runs (javac, java -jar, ffmpeg ≤ ${limit}s)`, exempt / max, `${num(exempt)} · ${share(exempt, t.heavy)}`),
+      chartRow("…through agent-run", t.queued / max, `${num(t.queued)} · ${share(t.queued, due)} of the rest`),
+      chartRow("…with explicit cores, memory and time", t.explicit / max, `${num(t.explicit)} · ${share(t.explicit, due)} of the rest`),
+      ...(audit.by_harness || []).map(h => el("div", {class: "usage-line"}, `${h.harness}: ${share(h.queued, h.heavy - (h.exempt || 0))} of ${num(h.heavy - (h.exempt || 0))} non-exempt heavy commands queued`)),
       findingBox(audit.finding));
+    $("exempt-section").hidden = !("exempt" in t);
+    if (!("exempt" in t)) return;
+    $("exempt").replaceChildren(
+      ...table([["Week of", "grow"], ["Exempt runs", "num"], ["Overruns", "num"], ["Overrun share", "num"]],
+        weeks.map(w => el("tr", null, el("td", {class: "grow"}, w.week), el("td", {class: "num"}, num(w.exempt)),
+          el("td", {class: "num"}, num(w.overruns)), el("td", {class: "num"}, share(w.overruns, w.exempt + w.overruns)))),
+        "No exemptable commands in this audit", "term"),
+      el("div", {class: "pad"}, ...(audit.exempt_overruns || []).slice(0, 5).map(o => el("div", {class: "usage-line"}, el("code", {class: "mono"}, o.shape),
+        ` overran ${num(o.count)}×: ${num(o.count - o.unknown)} timed past ${limit}s, ${num(o.unknown)} untimed (background)` + (o.longest ? `; longest ${dur(o.longest)}` : "")))),
+      findingBox(audit.exempt_finding));
   }
   // One y axis in cores (or jobs); hover shows the bin's values.
   function timelinePlot(tl, series, withBudget) {

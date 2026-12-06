@@ -22,6 +22,11 @@ being back online. It resumes at the same place and age. Never start a
 parallel copy, and never run the work outside the queue because the wait is
 long. `agent-run --status` shows waiting and detached tickets.
 
+A single `javac`, `java -jar`, or `ffmpeg` call you expect to finish within
+30 seconds may run directly. Queue anything longer, anything you are unsure
+about, and anything run in the background. These runs are audited and
+overruns are tracked.
+
 Use `--exclusive` for benchmarks and timing measurements that need the
 machine to themselves. Keep ordinary builds and tests in the shared queue.
 Exclusivity includes the GPU. Set `--cores`, `--mem`, and `--est` as usual.

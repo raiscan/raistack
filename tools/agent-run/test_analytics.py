@@ -7,7 +7,9 @@ import unittest
 
 from agent_run import GIB
 import agent_run_analytics as analytics
+import agent_run_audit as audit_module
 from agent_run_audit import classify, commands_in_codex
+import agent_run_logs as logs
 
 NOW = 1_800_000_000.0
 
@@ -120,6 +122,14 @@ class PlantedBottlenecks(unittest.TestCase):
         grouped = analytics.analyze(self.events, [], NOW, group="command")
         self.assertIn("fat", {row["name"] for row in grouped["groups"]})
 
+    def test_thread_ids_cut_at_96_characters_still_find_their_title(self):
+        threads = FakeThreads()
+        full = "thread:delegated-task:" + "x" * 120
+        threads.titles[full] = "Delegated child"
+        cut = analytics.clean(event("child", agent=dict(harness="claude", thread=full[:96])))
+        result = analytics.analyze([cut], [], NOW, threads=threads)
+        self.assertEqual(result["agents"][0]["title"], "Delegated child")
+
     def test_output_is_strict_json(self):
         json.dumps(self.result, allow_nan=False)
 
@@ -137,6 +147,24 @@ class LoadingTests(unittest.TestCase):
         with log.open("a") as stream:
             stream.write(json.dumps(event("c", ago=10)) + "\n")
         self.assertEqual(source(hours_back=0)["summary"]["runs"], 2)
+
+    def test_archived_segments_are_read_and_old_ones_skipped_by_window(self):
+        directory = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or "/var/tmp")
+        self.addCleanup(directory.cleanup)
+        state = Path(directory.name)
+        for name, ago in (("old", 40 * 86400), ("recent", 3600)):
+            (state / "telemetry.jsonl").write_text(json.dumps(event(name, ago=ago)) + "\n")
+            self.assertTrue(logs.rotate(state, "telemetry.jsonl", 1, 1))
+        logs.compress(state, "telemetry.jsonl")
+        old, recent = logs.segments(state, "telemetry.jsonl")  # A segment's mtime follows its newest record.
+        os.utime(old, (NOW - 40 * 86400,) * 2)
+        os.utime(recent, (NOW,) * 2)
+        (state / "telemetry.jsonl").write_text(json.dumps(event("live", ago=10)) + "\n")
+        self.assertEqual(len(list(state.glob("telemetry-*.jsonl.gz"))), 2)
+        everything, _, _ = analytics.load(state)
+        self.assertEqual([e["label"] for e in everything], ["old", "recent", "live"])
+        week, _, _ = analytics.load(state, NOW - 7 * 86400)
+        self.assertEqual([e["label"] for e in week], ["recent", "live"])
 
 
 class AuditClassifierTests(unittest.TestCase):
@@ -161,6 +189,60 @@ class AuditClassifierTests(unittest.TestCase):
         # A worktree removed since still resolves through the checkout above it.
         gone = repo / ".worktrees/removed"
         self.assertEqual(classify(f"cd {gone} && setsid -f sh -c 'python3 tools/queue.py test'", "/")[:2], (True, True))
+
+    def test_short_tool_runs_are_exemptable_unless_another_heavy_step_shares_the_call(self):
+        self.assertTrue(classify("ffmpeg -i a.mp4 b.gif")[4])
+        self.assertTrue(classify("cd x && javac A.java && java -cp . A")[4])
+        self.assertTrue(classify("java -jar tool.jar --x")[4])
+        self.assertFalse(classify("javac A.java && mvn test")[4])
+        self.assertFalse(classify("mvn -q test")[4])
+
+    def test_audit_exempts_short_runs_and_counts_overruns(self):
+        directory = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or "/var/tmp")
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "s.jsonl"
+
+        def call(i, command, at, done, background=False):
+            use = dict(timestamp=at, cwd="/", message=dict(content=[dict(
+                type="tool_use", id=f"u{i}", name="Bash", input=dict(command=command, run_in_background=background))]))
+            result = dict(timestamp=done, message=dict(content=[dict(type="tool_result", tool_use_id=f"u{i}")]))
+            return json.dumps(use) + "\n" + json.dumps(result) + "\n"
+
+        path.write_text(call(1, "ffmpeg -i a b", "2027-01-15T10:00:00Z", "2027-01-15T10:00:05Z")
+                        + call(2, "ffmpeg -i big out", "2027-01-15T10:01:00Z", "2027-01-15T10:03:00Z")
+                        + call(3, "javac A.java", "2027-01-15T10:04:00Z", "2027-01-15T10:04:01Z", background=True)
+                        + call(4, "mvn test", "2027-01-15T10:05:00Z", "2027-01-15T10:05:02Z"))
+        os.utime(path, (1_800_010_000,) * 2)
+        result = audit_module.audit(days=30, now=1_800_100_000, sources=[("claude", "s", path, 0)])
+        self.assertEqual(result["totals"], dict(heavy=4, queued=0, explicit=0, exempt=1))
+        overruns = {row["shape"]: row for row in result["exempt_overruns"]}
+        self.assertEqual((overruns["ffmpeg …"]["count"], overruns["ffmpeg …"]["longest"]), (1, 120))
+        self.assertEqual(overruns["javac …"]["unknown"], 1)  # Backgrounded: duration unknown.
+        self.assertEqual(sum(w["exempt"] for w in result["weeks"]), 1)
+        self.assertEqual(sum(w["overruns"] for w in result["weeks"]), 2)
+        self.assertIn("1 exemptable runs", result["exempt_finding"]["text"])
+
+    def test_codex_commands_still_running_finish_at_their_poll(self):
+        directory = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or "/var/tmp")
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "rollout.jsonl"
+
+        def line(at, kind, call, **fields):
+            return json.dumps(dict(timestamp=at, type="response_item", payload=dict(type=kind, call_id=call, **fields))) + "\n"
+
+        running = json.dumps(dict(session_id=7, output="..."))
+        done = json.dumps(dict(exit_code=0, output="ok"))
+        path.write_text(
+            line("2027-01-15T10:00:00Z", "custom_tool_call", "a", input="exec_command({cmd:`ffmpeg -i a b`})")
+            + line("2027-01-15T10:00:10Z", "custom_tool_call_output", "a",
+                   output=[dict(type="input_text", text="Wall time 10 seconds"), dict(type="input_text", text=running)])
+            + line("2027-01-15T10:00:40Z", "custom_tool_call", "b", input="write_stdin({session_id:7,chars:\"\"})")
+            + line("2027-01-15T10:00:45Z", "custom_tool_call_output", "b", output=[dict(type="input_text", text=done)])
+            + line("2027-01-15T10:01:00Z", "custom_tool_call", "c", input="exec_command({cmd:`javac A.java`})")
+            + line("2027-01-15T10:01:02Z", "custom_tool_call_output", "c",
+                   output=[dict(type="input_text", text="Wall time 1.5 seconds"), dict(type="input_text", text=done)]))
+        self.assertEqual([(cmd, seconds) for _, _, cmd, seconds in audit_module.codex_calls(path)],
+                         [("ffmpeg -i a b", 45.0), ("javac A.java", 1.5)])
 
     def test_codex_wrappers(self):
         self.assertEqual(commands_in_codex('text(await tools.exec_command({cmd:"cd /x && mvn test"}))'),
