@@ -2,10 +2,10 @@
 
 The scan works for any agent harness. A process counts when it uses at least
 one core over a sample or holds at least 1 GiB, runs under a shell started by
-an agent harness (Claude Code, Codex, Antigravity, Grok, or the T3 Code
-server), and has no agent-run launcher among its ancestors. Each finding is
-attributed through its ancestry: the harness, T3's thread id and title when T3
-started it, the harness's own session id where the process environment
+an agent harness (Claude Code, Codex, Antigravity's agy, Grok, or the T3
+Code server), and has no agent-run launcher among its ancestors. Each finding
+is attributed through its ancestry: the harness, T3's thread id and title when
+T3 started it, the harness's own session id where the process environment
 carries one, and the working directory. Only those named environment variables
 are read. "Why" is best effort from local transcripts: the Bash tool
 description in Claude Code, or the assistant text before the matching call in
@@ -34,11 +34,14 @@ IDENTITY_CHARS = 256  # T3 delegated-task thread ids run past 100 characters.
 TAIL_BYTES = 256 << 10
 HEAVY_CORES = .9  # A busy single-threaded job, allowing for tick rounding.
 HEAVY_RSS = 1 << 30
-HARNESSES = {"claude": "claude", "codex": "codex", "antigravity": "antigravity", "grok": "grok",
-             "t3code": "t3"}
+# Process name -> harness. Antigravity's CLI runs as `agy`.
+HARNESSES = {"claude": "claude", "codex": "codex", "antigravity": "antigravity", "agy": "antigravity",
+             "grok": "grok", "t3code": "t3"}
 SHELLS = {"bash", "zsh", "sh", "dash", "fish"}
-TAGS = ("T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID")
-SESSION_TAGS = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID"}
+TAGS = ("T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID",
+        "ANTIGRAVITY_CONVERSATION_ID")
+SESSION_TAGS = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID",
+                "antigravity": "ANTIGRAVITY_CONVERSATION_ID"}
 T3_STATE = Path.home() / ".t3/userdata/statev2.sqlite"
 CLAUDE_PROJECTS = Path.home() / ".claude/projects"
 CODEX_SESSIONS = Path.home() / ".codex/sessions"
