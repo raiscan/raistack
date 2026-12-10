@@ -195,16 +195,16 @@ harness. While a launcher is alive it takes a turn, one process at a time,
 at sampling Linux process counters once a second in a background thread.
 A job counts when it uses at least 0.9 cores over a sample, or 1 GiB of
 memory, summed over the processes it started. It must run under a shell (or
-carry Codex's tool call id) beneath a Claude Code, Codex, Antigravity, Grok
-or T3 Code process, with no agent-run launcher among its ancestors. Harness
+carry Codex's tool call id) beneath a Claude Code, Codex, Antigravity (`agy`),
+Grok or T3 Code process, with no agent-run launcher among its ancestors. Harness
 helpers such as MCP or language servers do not count.
 
 Each record holds when the job started, the harness, the T3 thread id and
 title (read-only from T3's database), the harness session id, the working
 directory, the command shown the same sanitized way as queue records, and
 its CPU and memory. Only `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
-`CODEX_THREAD_ID` and `CODEX_TOOL_CALL_ID` are read from process
-environments. Why is best effort, up to 160 characters: the description of
+`CODEX_THREAD_ID`, `CODEX_TOOL_CALL_ID` and `ANTIGRAVITY_CONVERSATION_ID`
+are read from process environments. Why is best effort, up to 160 characters: the description of
 the matching Bash call in a Claude Code transcript, or the assistant text
 before the matching call in the Codex thread log. Antigravity and Grok keep
 no readable tool-call records here, so their entries have no why. The log is

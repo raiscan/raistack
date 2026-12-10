@@ -111,6 +111,16 @@ class BypassScanTests(unittest.TestCase):
         [found] = self.scan()
         self.assertEqual((found["harness"], found["thread"], found.get("why")), ("grok", "thread-g", None))
 
+    def test_antigravity_cli_runs_as_agy(self):
+        self.proc.add(40, "agy", 2, ["agy"], env=dict(T3CODE_THREAD_ID="thread-a"))
+        self.proc.add(41, "bash", 40, ["bash", "-c", "…"], env=dict(ANTIGRAVITY_CONVERSATION_ID="conv-1"))
+        self.proc.add(42, "cargo", 41, ["cargo", "build"], rss=2 << 30)
+        [found] = self.scan()
+        self.assertEqual((found["harness"], found["thread"], found["session"], found.get("why")),
+                         ("antigravity", "thread-a", "conv-1", None))
+        identity = bypass.agent_identity(self.proc.root, 42, dict(ANTIGRAVITY_CONVERSATION_ID="conv-1"))
+        self.assertEqual((identity["harness"], identity["session"]), ("antigravity", "conv-1"))
+
     def test_queue_jobs_harness_internals_and_desktop_apps_are_ignored(self):
         self.proc.add(40, "claude", 2, ["claude"])
         self.proc.add(41, "zsh", 40, ["zsh"])
