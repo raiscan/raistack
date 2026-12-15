@@ -309,8 +309,27 @@ def exclusive_turn(waiting, running, budget):
     return None, None
 
 
-def exclusive_wait_reason(job, running, turn):
+def backfill_window(running, now):
+    """Seconds an exclusive drain is expected to take, for backfilling.
+
+    A job inside its estimate is expected to end on time. A job past its
+    estimate is expected to run about as long again as it has overrun, so
+    backfill can delay the exclusive job by at most its overrun so far.
+    """
+    return max((abs(job["started"] + job["estimate"] - now) for job in running), default=0)
+
+
+def backfills(job, turn, window):
+    # A shorter job may use the capacity an exclusive drain leaves idle.
     blocker, phase = turn
+    return (phase == "draining" and blocker["id"] != job["id"] and not job.get("exclusive")
+            and job["estimate"] <= window)
+
+
+def exclusive_wait_reason(job, running, turn, window=0):
+    blocker, phase = turn
+    if blocker and backfills(job, turn, window):
+        return None
     if blocker and (phase == "running" or blocker["id"] != job["id"] or running):
         if phase == "draining" and not running:
             phase = "has priority"
@@ -342,8 +361,10 @@ def select(waiting, running, budget, now, has_slot, turn):
     blocker, _ = turn
     if blocker:
         if running:
-            return None
-        waiting = [blocker]
+            window = backfill_window(running, now)
+            waiting = [job for job in waiting if backfills(job, turn, window)]
+        else:
+            waiting = [blocker]
     available = headroom(running, budget)
     for job in waiting:
         if not budget.allows(job):
@@ -362,6 +383,7 @@ def admission_reasons(waiting, running, budget, now, complete):
     selected = select(waiting, running, budget, now, has_slot, turn) if budget and complete else None
     cores, mem, vram = headroom(running, budget) if budget else (0, 0, 0)
     retrying_cpu = budget and complete and cpu_retry(waiting, running, budget, now)
+    window = backfill_window(running, now)
     draining = False
     earlier_ready = False
     for position, job in enumerate(waiting, 1):
@@ -369,9 +391,8 @@ def admission_reasons(waiting, running, budget, now, complete):
             reason = "Admission unknown"
         elif not budget.allows(job):
             reason = "Exceeds machine budget"
-        elif conflict := exclusive_wait_reason(job, running, turn):
+        elif conflict := exclusive_wait_reason(job, running, turn, window):
             reason = conflict
-            draining = draining or should_drain(job, running, budget, now)
         elif not has_slot:
             reason = "All lease slots occupied"
         elif retrying_cpu:
@@ -693,7 +714,7 @@ class Queue:
                 cwd = json.dumps(job["cwd"], ensure_ascii=True)[1:-1]
                 suffix = ""
                 if state == "waiting":
-                    reason = exclusive_wait_reason(job, running, turn)
+                    reason = exclusive_wait_reason(job, running, turn, backfill_window(running, now))
                     if reason is None and cpu_retry(waiting, running, budget, now):
                         reason = "Refreshing CPU after queue drained"
                     if reason:

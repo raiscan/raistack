@@ -68,6 +68,52 @@ assert [child.wait() for child in children] == [0, 0]
 """
 
 
+class BackfillTests(unittest.TestCase):
+    """Admission decisions while an exclusive job drains the queue."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        import agent_run
+        self.agent_run = agent_run
+        self.budget = agent_run.Budget(8, 8, 8, 8, 300, 0, 0)
+
+    def choose(self, waiting, running, now):
+        turn = self.agent_run.exclusive_turn(waiting, running, self.budget)
+        return self.agent_run.select(waiting, running, self.budget, now, True, turn)
+
+    def test_overdue_job_opens_a_window_as_long_as_its_overrun(self):
+        # A 30m job is 1h overdue: the drain is expected to take about 1h more.
+        running = [dict(id="slow", cores=2, mem=2, started=0, estimate=1800)]
+        bench = dict(id="bench", cores=1, mem=1, queued=10, estimate=60, exclusive=True)
+        hour = dict(id="hour", cores=1, mem=1, queued=20, estimate=3600)
+        long = dict(id="long", cores=1, mem=1, queued=30, estimate=7200)
+        self.assertEqual(self.choose([bench, hour, long], running, 5400), "hour")
+        self.assertIsNone(self.choose([bench, long], running, 5400))
+        # Just past its estimate, nothing backfills yet.
+        self.assertIsNone(self.choose([bench, hour], running, 1801))
+
+    def test_exclusive_waiters_never_backfill_and_exclusive_runs_alone(self):
+        running = [dict(id="slow", cores=2, mem=2, started=0, estimate=1800)]
+        bench = dict(id="bench", cores=1, mem=1, queued=10, estimate=60, exclusive=True)
+        other = dict(id="other", cores=1, mem=1, queued=20, estimate=1, exclusive=True)
+        self.assertIsNone(self.choose([bench, other], running, 100))
+        held = [dict(bench, started=0)]
+        quick = dict(id="quick", cores=1, mem=1, queued=20, estimate=1)
+        self.assertIsNone(self.choose([quick], held, 100000))
+        self.assertEqual(self.choose([bench, quick], [], 100), "bench")
+
+    def test_reasons_mark_backfill_ready(self):
+        running = [dict(id="slow", cores=2, mem=2, started=0, estimate=1800)]
+        bench = dict(id="bench", label="bench", cores=1, mem=1, queued=10, estimate=60, exclusive=True)
+        hour = dict(id="hour", label="hour", cores=1, mem=1, queued=20, estimate=3600, vram=0)
+        long = dict(id="long", label="long", cores=1, mem=1, queued=30, estimate=7200, vram=0)
+        waiting = [bench, hour, long]
+        self.agent_run.admission_reasons(waiting, running, self.budget, 5400, True)
+        self.assertEqual([job["admission"] for job in waiting],
+                         ["Exclusive job bench draining", "Ready in this snapshot",
+                          "Exclusive job bench draining"])
+
+
 class RunnerTests(unittest.TestCase):
     def setUp(self):
         # These fixtures are tiny, and live out of the source checkout.
@@ -474,13 +520,19 @@ while True:
         bench = self.job("bench", 1, "1M", flags=("--exclusive",))
         self.wait_for(lambda: (self.state / "exclusive-drain").is_symlink())
         self.assertTrue(self.status_has("Exclusive job bench draining"))
-        later = self.job("later", 1, "1M", "1s")
+        later = self.job("later", 1, "1M", "1h")
         self.wait_for(lambda: self.status_has("waiting later"))
+        # A job that should end before the running job does fills the drain.
+        short = self.job("short", 1, "1M", "1s")
+        self.started("short")
         self.assertFalse((self.root / "bench.pid").exists())
         self.assertFalse((self.root / "later.pid").exists())
 
         self.stop_job("first")
         self.assertEqual(first.wait(timeout=5), 0)
+        self.assertFalse((self.root / "bench.pid").exists())
+        self.stop_job("short")
+        self.assertEqual(short.wait(timeout=5), 0)
         self.started("bench")
         self.assertTrue(self.status_has("Exclusive job bench running"))
         self.assertFalse((self.root / "later.pid").exists())

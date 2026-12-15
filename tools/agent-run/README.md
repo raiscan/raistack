@@ -116,8 +116,14 @@ last running job leaves before backfill can start. The aged job keeps
 priority when it fits.
 
 Exclusive waiters use the same estimate and aging order. When an exclusive
-waiter reaches the front, it keeps its turn and admission pauses while all
-running jobs finish. No other job starts while the exclusive command holds its
+waiter reaches the front, it keeps its turn while all running jobs finish.
+During that drain, a non-exclusive job that fits can backfill only if its
+estimate ends before the drain is expected to. A running job within its
+estimate is expected to end on time. An overdue job is expected to run about
+as long again as it has overrun, so a 30 minute job at 2 hours lets backfill
+jobs of up to 90 minutes start. Backfill can delay the exclusive job by at most
+the overrun seen so far, while the machine does not sit idle behind an
+overrunning job. No other job starts while the exclusive command holds its
 lease. Older records can remain in place and count as ordinary jobs. All
 launchers admitting jobs must support `--exclusive` for machine exclusivity
 to be guaranteed, so restart any still-waiting older launchers before using it.
