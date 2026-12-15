@@ -144,11 +144,14 @@ class DashboardTests(unittest.TestCase):
         self.record(self.state / "slot-0.lock", self.job("build", started=self.now - 4))
         self.record(self.state / "waiting" / "bench.json", self.job("bench", exclusive=True))
         self.record(self.state / "waiting" / "next.json", self.job("next", estimate=1))
+        self.record(self.state / "waiting" / "later.json", self.job("later", estimate=3600))
         (self.state / "exclusive-drain").symlink_to("bench")
         with patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 24 * GIB, 1)):
-            bench, later = self.source()["waiting"]
+            bench, short, later = self.source()["waiting"]
         self.assertTrue(bench["exclusive"])
         self.assertEqual(bench["admission"], "Exclusive job bench draining")
+        # The build has about 56s left, so only the 1s job can backfill.
+        self.assertEqual(short["admission"], "Ready in this snapshot")
         self.assertEqual(later["admission"], "Exclusive job bench draining")
 
     def test_snapshot_shows_running_and_completed_machine_exclusive_jobs(self):
