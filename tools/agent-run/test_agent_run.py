@@ -114,7 +114,7 @@ class BackfillTests(unittest.TestCase):
                           "Exclusive job bench draining"])
 
 
-class RunnerTests(unittest.TestCase):
+class RunnerFixture(unittest.TestCase):
     def setUp(self):
         # These fixtures are tiny, and live out of the source checkout.
         scratch = os.environ.get("TMPDIR") or "/var/tmp"
@@ -124,6 +124,8 @@ class RunnerTests(unittest.TestCase):
         self.state = self.root / "agent-run"
         self.state.mkdir()
         self.env = dict(os.environ, XDG_STATE_HOME=str(self.root))
+        self.env.pop("AGENT_RUN_PRIORITY", None)
+        self.runner = ROOT
         self.using_budget()
         self.host()
 
@@ -132,18 +134,6 @@ class RunnerTests(unittest.TestCase):
         sample = self.root / "host.next"
         sample.write_text(json.dumps([32, 32 << 30, available, load]))
         sample.replace(self.root / "host.json")
-
-    def test_short_cpu_sample_blocks_saturation_then_admits_despite_high_load_average(self):
-        now = time.clock_gettime(time.CLOCK_BOOTTIME)
-        (self.root / "cpu.json").write_text(json.dumps([now, now + 1.8]))
-        self.host(load=31)
-        job = self.job("sampled", 1, "512M")
-        self.wait_for(lambda: self.status_has("0.0 cores"))
-        self.assertFalse((self.root / "sampled.pid").exists())
-        self.started("sampled")
-        self.assertTrue(self.status_has("CPU: short window"))
-        self.stop_job("sampled")
-        self.assertEqual(job.wait(timeout=5), 0)
 
     def gpu(self, used=0, total=16 << 30):
         sample = self.root / "gpu.next"
@@ -155,7 +145,7 @@ class RunnerTests(unittest.TestCase):
         (self.state / "config.json").write_text(json.dumps(config))
 
     def command(self, *args):
-        return [sys.executable, "-c", ENTRY, str(ROOT), *args]
+        return [sys.executable, "-c", ENTRY, str(self.runner), *args]
 
     def cli(self, *args):
         return subprocess.run(self.command(*args), env=self.env,
@@ -201,6 +191,27 @@ class RunnerTests(unittest.TestCase):
         status = self.cli("--status")
         self.assertEqual(status.returncode, 0, status.stderr)
         return line in status.stdout
+
+    @staticmethod
+    def kill_child(fd):
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+class RunnerTests(RunnerFixture):
+    def test_short_cpu_sample_blocks_saturation_then_admits_despite_high_load_average(self):
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        (self.root / "cpu.json").write_text(json.dumps([now, now + 1.8]))
+        self.host(load=31)
+        job = self.job("sampled", 1, "512M")
+        self.wait_for(lambda: self.status_has("0.0 cores"))
+        self.assertFalse((self.root / "sampled.pid").exists())
+        self.started("sampled")
+        self.assertTrue(self.status_has("CPU: short window"))
+        self.stop_job("sampled")
+        self.assertEqual(job.wait(timeout=5), 0)
 
     def test_concurrent_admission_across_working_directories_and_memory_limit(self):
         first = self.job("first", 1, "1G")
@@ -292,13 +303,6 @@ class RunnerTests(unittest.TestCase):
         self.wait_for(lambda: self.status_has("waiting next"))
         self.kill_child(fd)
         self.started("next")
-
-    @staticmethod
-    def kill_child(fd):
-        try:
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
 
     def test_killed_waiter_cannot_block_queue(self):
         first = self.job("first", 4, "1M")

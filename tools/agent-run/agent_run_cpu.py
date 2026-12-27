@@ -8,6 +8,9 @@ from pathlib import Path
 import stat
 import time
 
+from agent_run_scope import scope_path, unit
+from agent_run_usage import TICKS_PER_SECOND, process_rows, process_tree
+
 WINDOW = 1.0
 MAX_WINDOW = 2.5
 CACHE_NAME = "cpu-sample.json"
@@ -27,6 +30,7 @@ class CpuReading:
     busy: float = 0
     window: float = 0
     settling: bool = False
+    background: float = 0
 
 
 @lru_cache(maxsize=1)
@@ -69,14 +73,14 @@ def read_state(root, name=CACHE_NAME):
     return {}
 
 
-def write_state(root, state):
+def write_state(root, state, name=CACHE_NAME):
     # All writers already hold the queue's admission gate.
-    staging = root / (CACHE_NAME + ".tmp")
+    staging = root / (name + ".tmp")
     staging.unlink(missing_ok=True)
     fd = os.open(staging, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as stream:
-        json.dump(state, stream)
-    staging.replace(root / CACHE_NAME)
+        json.dump(state, stream, indent=None if name == CACHE_NAME else 2)
+    staging.replace(root / name)
 
 
 def compatible(raw, anchor):
@@ -88,7 +92,25 @@ def compatible(raw, anchor):
             and all(type(tick) is int and 0 <= tick <= now for tick, now in zip(ticks, anchor.ticks)))
 
 
-def measure_cpu(root, running, *, write=False, cores=None):
+def background_seconds(jobs):
+    """Cumulative CPU for each lease, including workers that already exited."""
+    result = {}
+    rows = None
+    for job in jobs:
+        try:
+            counters = (scope_path(unit(job)) / "cpu.stat").read_text().splitlines()
+            result[job["id"]] = int(dict(line.split() for line in counters)["usage_usec"]) / 1e6
+        except (OSError, ValueError, KeyError):
+            # No systemd scope. Follow the launcher's child session as a fallback.
+            if rows is None:
+                rows = process_rows(Path("/proc"))
+            roots = [p.pid for p in rows.values() if p.parent == job["pid"] and p.session == p.pid]
+            members = process_tree(rows, roots)
+            result[job["id"]] = sum(rows[p].ticks + rows[p].reaped_ticks for p in members) / TICKS_PER_SECOND
+    return result
+
+
+def measure_cpu(root, running, *, write=False, cores=None, background=()):
     anchor = read_anchor()
     fallback = CpuReading("load average fallback")
     if anchor is None or (cores is not None and len(anchor.cpus) != cores):
@@ -103,23 +125,38 @@ def measure_cpu(root, running, *, write=False, cores=None):
     idle = anchor.time if drained else state.get("idle_since")
     settling = (not running and type(idle) in (int, float) and anchor.time - WINDOW < idle <= anchor.time)
     rotate = current is None or drained or anchor.time - current[0] >= WINDOW
+    usage = background_seconds(background)
+    recent, older = state.get("recent_bg", {}), state.get("older_bg", {})
     if write and (rotate or state.get("running") is not running):
         try:
             write_state(root, dict(boot=anchor.boot, cpus=anchor.cpus,
                                    current=(anchor.time, anchor.ticks) if rotate else current,
                                    previous=current if rotate else previous,
+                                   recent_bg=usage if rotate else recent,
+                                   older_bg=recent if rotate else older,
                                    running=running, idle_since=idle if settling else None))
         except OSError:
             return fallback
 
-    for point in (current, previous):
+    for point, before in ((current, recent), (previous, older)):
         if point is None or anchor.time - point[0] < WINDOW:
             continue
         delta = [now - old for old, now in zip(point[1], anchor.ticks)]
         total = sum(delta)
         if total:
             busy = len(anchor.cpus) * (total - delta[3] - delta[4]) / total
-            return CpuReading("short window", busy, anchor.time - point[0], settling)
+            window = anchor.time - point[0]
+            # An old writer can replace the anchors without background
+            # counters. Never subtract an entire lifetime from one window.
+            if not isinstance(before, dict):
+                before = {}
+            now = time.monotonic()
+            for job in background:
+                if now - job["started"] < window:
+                    before.setdefault(job["id"], 0)
+            seconds = sum(max(0, value - before[key]) for key, value in usage.items()
+                          if type(before.get(key)) in (float, int))
+            return CpuReading("short window", busy, window, settling, min(busy, seconds / window))
         return fallback
     return CpuReading("sampling", settling=settling)
 

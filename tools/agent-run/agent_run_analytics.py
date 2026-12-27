@@ -35,6 +35,7 @@ CATEGORIES = (
     ("GPU", "VRAM or exclusive GPU use"),
     ("Exclusive jobs", "a machine-exclusive job ran or was draining the machine"),
     ("Queue order", "an earlier or aged waiter went first"),
+    ("Background policy", "background limits, protected turns or room kept for normal jobs"),
     ("Slots", "all lease slots were occupied"),
     ("Admission lag", "ready but not yet admitted between polls"),
     ("Other", "a reason this version does not recognise"),
@@ -57,6 +58,8 @@ ACTIONS = {
 
 def category(reason):
     text = reason.lower()
+    if text.startswith(("background ", "keeping ", "protecting ", "reserving a background", "waiting for legacy")):
+        return "Background policy"
     if "exclusive gpu" in text or "gpu in use" in text or "vram" in text:
         return "GPU"
     if "exclusive" in text or "running jobs to finish" in text:
