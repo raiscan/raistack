@@ -71,6 +71,25 @@ class DashboardTests(unittest.TestCase):
         self.assertGreaterEqual(waiting[0]["wait_seconds"], 10)
         self.assertEqual(result["machine"]["reserve_mem"], 6 * GIB)
 
+    def test_priority_and_background_reason_include_running_and_legacy_history(self):
+        directory = self.state / "waiting-background"
+        directory.mkdir()
+        self.record(self.state / "priorities.json", {"max_mem": "1G"}, locked=False)
+        self.record(self.state / "slot-0.lock",
+                    self.job("held", started=self.now - 3, priority="background", protected=True))
+        self.record(directory / "next.json", self.job("next", priority="background"))
+        past = dict(time=time.time(), exit_code=0, wait_seconds=1, hold_seconds=2)
+        (self.state / "telemetry.jsonl").write_text(
+            json.dumps(past) + "\n" + json.dumps(dict(past, priority="background")) + "\n")
+        with patch("agent_run_dashboard.host_resources", return_value=(16, 32 * GIB, 24 * GIB, 1)):
+            result = self.source()
+        self.assertTrue(result["running"][0]["protected"])
+        self.assertEqual(result["waiting"][0]["priority"], "background")
+        self.assertEqual(result["waiting"][0]["admission"], "Background memory ceiling")
+        self.assertEqual([j["priority"] for j in result["recent"]], ["background", "normal"])
+        self.assertEqual({p.name for p in self.state.iterdir()},
+                         {"waiting", "waiting-background", "priorities.json", "slot-0.lock", "telemetry.jsonl"})
+
     def test_idle_queue_backfills_behind_aged_waiter_blocked_by_live_memory(self):
         self.record(self.state / "waiting" / "large.json", self.job("large", mem=12 * GIB))
         self.record(self.state / "waiting" / "small.json", self.job("small", queued=self.now - 1))

@@ -7,6 +7,7 @@ support. The crash test also uses Linux pidfds (Linux 5.3+).
 ```sh
 ln -s "$PWD/agent-run" ~/.local/bin/agent-run
 agent-run --mem 4G --cores 4 --est 10m --label "Build" -- make test
+agent-run --priority background --cores 2 --mem 1G --est 3m -- make thumbnails
 agent-run --vram 10G --cores 2 --mem 4G --label "Whisper" -- python transcribe.py
 agent-run --exclusive --cores 2 --mem 2G --est 1m --label "Frame timing" -- ./measure
 agent-run --status
@@ -36,6 +37,96 @@ Use `--exclusive` for benchmarks and timing measurements that need the shared
 machine to themselves. Keep ordinary builds and tests in the shared queue.
 Machine exclusivity includes the GPU and works without detectable GPU counters.
 Job estimates and hints such as `--cores` with `--java-cores` still apply.
+
+## Background work
+
+Use `background` for work that can wait for spare capacity, such as a batch
+of renders. The default is `normal`. Choose a class with `--priority`, then
+`AGENT_RUN_PRIORITY`, then a project rule, in decreasing order of precedence.
+The command inherits the resolved class in `AGENT_RUN_PRIORITY`. Nested
+launchers still need their own resources, so avoid waiting inside a job
+that holds all the capacity its child needs.
+
+```sh
+agent-run --set-priority '~/code/projects/render*' background
+agent-run --list-priorities
+agent-run --priority normal -- make test
+agent-run --remove-priority '~/code/projects/render*'
+```
+
+Quote the glob so the shell leaves it intact. It matches the absolute
+working directory or any parent, including sibling worktrees with a common
+prefix. The last matching rule wins. Use the same pattern to remove it.
+Changes apply to new submissions. Re-attach from the same priority class.
+
+The rules and optional limits live in `priorities.json` alongside
+`config.json`. The commands above update only `projects`. Replace the file
+atomically to adjust the limits, which are reread at each poll. Defaults are
+
+```json
+{
+  "projects": {},
+  "max_mem": "8G",
+  "max_vram": "6G",
+  "keep_mem": "4G",
+  "keep_vram": "4G",
+  "after_seconds": 900
+}
+```
+
+* Normal jobs go first. Background jobs use spare cores and leave the
+  `keep_*` amounts free in both the reservations and the live readings.
+  Set either to `"0"` to disable that margin. On a smaller machine the sum
+  of a request and its margin is capped at the corresponding machine budget.
+  CPU-only jobs never need spare VRAM.
+* A background waiter cannot start a drain. It can run beside a blocked
+  normal job only when the two can share memory, GPU and slots, or when it
+  fits the existing normal machine-exclusive backfill window. Estimates
+  can be wrong. Running commands are never suspended or requeued.
+* The `max_*` limits cap **total background reservations**, even on a
+  protected turn. Requests larger than a cap fail immediately. All running
+  jobs count against memory and VRAM. An unexpectedly large job, a future
+  exclusive request or a GPU conflict can still cause a wait.
+* Normal jobs can reclaim background cores. The short CPU sample subtracts
+  measured background CPU time from the same window. The load-average
+  fallback stays conservative. On Linux with a systemd user manager,
+  `busctl` puts just the child in its own scope with `CPUWeight=idle` (1
+  before systemd 252) and `IOWeight=1`. Actual sharing depends on the
+  controllers and I/O scheduler. Without a scope the command uses nice 19
+  and attempts idle I/O priority with `ionice`. That fallback gives weaker
+  isolation between cgroups.
+* The scope is bound to the unit the launcher runs in. When an agent and
+  everything in its scope is stopped, its background commands stop too, as
+  they would have done inside. If memory runs out all the same, the kernel
+  picks background commands first (`oom_score_adj` 500).
+
+### How long can a background job wait?
+
+One exception prevents normal arrivals from continually refilling a scarce
+resource. After 900 seconds the oldest live background ticket can take a
+**protected turn** in the aged queue. It keeps its low OS weights and can
+borrow CPU and the extra `keep_*` margins. It can hold back conflicting
+refills until it fits. Physical memory, VRAM, both ceilings, lease slots and
+exclusivity still apply. Only one protected lease runs at once. Other
+background jobs still need spare capacity.
+
+More precisely, let A be `aging_seconds` (300 by default). A ticket is due
+at the later of its arrival plus `after_seconds` and the last protected
+start plus A. Once due, oldest and free of a previous protected lease, it
+enters the aged queue with ordering time **due minus A**. This puts normals
+waiting since the previous turn ahead of it. Later arrivals cannot jump
+that position. An existing exclusive drain keeps its turn.
+
+Suppose conflicting leases clear within H seconds of a drain, including
+any backfill, and live checks and polling take at most P seconds after
+that. With N earlier heads, the start bound is **(N + 1) × (H + P)** more
+seconds. Each head blocks conflicting refills and removes one predecessor
+when it starts. Apply the same rule in order to older background tickets.
+This assumes stable limits, upgraded launchers and no older detached
+tickets returning. There is no fixed wall-clock bound
+when a lease runs forever, external users keep memory full or a launcher
+stops polling. The continuous-arrival test exercises both a full machine
+and successive protected turns.
 
 ## GPU memory
 
@@ -75,6 +166,13 @@ commits or conflicting edits stop the update and leave the checkout
 unchanged. Run `install.sh` again when the update reports that it changed,
 and restart a running dashboard to load the new version.
 
+Priority support can roll out while older launchers wait. Keep the same
+state directory and leave `config.json` unchanged. New launchers keep
+background tickets in `waiting-background/`, invisible to old elections,
+and use the same slot files for running jobs. While a pre-priority waiter
+is active, new launchers use the old CPU accounting and defer new background
+starts. Once those waiters start or detach, full priority handling resumes.
+
 ## Budget and ordering
 
 All agents on this account should use the same `XDG_STATE_HOME`. State lives in
@@ -107,7 +205,7 @@ is optional. Example with lower caps and the default desktop reserves and aging:
 ```
 
 Limits are reread during admission. Publish config changes by replacing the file
-atomically. Short estimates get priority and smaller jobs can fill spare
+atomically. Among normal jobs, short estimates get priority and smaller jobs can fill spare
 capacity. After five minutes a waiter gets arrival-order priority. If the
 oldest aged job cannot fit yet, the queue lets running jobs drain. If the
 queue is idle and live resources still fall short, a job that fits can start.
@@ -134,6 +232,9 @@ The launcher forwards INT, TERM, HUP and QUIT to the child process group and
 returns the child's exit code (128 plus the signal for signal exits). Use it
 for foreground batch commands, including commands with redirected stdin.
 The launched process group has no controlling terminal.
+On background cancellation, the group has two seconds to exit before
+SIGKILL. The launcher also asks systemd to kill remaining scope members
+when the command exits, including workers that changed sessions.
 
 Linux closes leases on exit. The launcher and command hold the execution lease
 jointly, so a killed launcher leaves a surviving child accounted for. A wrapper
@@ -144,7 +245,9 @@ Keep the state directory and slot files in place while the queue is in use.
 
 `--status` shows running and waiting labels, requesting PIDs, elapsed times,
 reservations, directories, any exclusive job blocking admission, and detached
-tickets that a re-run can still attach to. `--stats`
+tickets that a re-run can still attach to. Status and the dashboard show
+each job's class, protected turns and the current reason for waiting.
+`--stats` reports waits by class and recorded background wait reasons,
 summarizes completed wait/hold times and counts machine-exclusive completions
 and nonzero exits from `telemetry.jsonl`. A launcher killed before completion
 cannot write a completion event.
@@ -373,3 +476,17 @@ python3 -m unittest -v
 The suite uses independent working directories, real flock leases and tiny
 Python children. Host counter samples are simulated for repeatable admission
 tests.
+
+To compare policies, run `python3 replay.py STATE_DIR START` from this
+directory. Supply a directory of telemetry segments and the first Unix
+second of a six-hour window. It reads the priority settings, runs the
+selector with the original arrivals alone, then adds five agents (change
+with `--agents`, default seed 47) at normal and at background priority.
+Each asks for one job, waits for it, thinks for one to seven minutes and
+asks for the next. It prints counts and wait times only, the recorded ones
+first. The model holds measured durations and average CPU constant, with a
+32-core, 30 GiB machine and 16 GiB GPU. Choose `--fill` (the typical share
+of its peak memory a job holds) and `--outside` (GiB in use outside the
+queue) so that the run without extra jobs comes close to the recorded
+waits. It models scheduling, without predicting the effect of CPU or disk
+contention on runtime.

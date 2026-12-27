@@ -13,11 +13,11 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from agent_run import (SLOTS, TELEMETRY, admission_reasons, budget_for, configured_gpu, cpu_budget, display_command,
-                       exclusive_claim, host_resources, ordered_waiters, request_flags)
+from agent_run import (SLOTS, TELEMETRY, admission_reasons, budget_for, configured_gpu, display_command,
+                       exclusive_claim, host_resources, memory, ordered_waiters, request_flags, sample_budget)
 from agent_run_analytics import Analytics
 import agent_run_logs as logs
-from agent_run_cpu import measure_cpu
+import agent_run_priority as priorities
 from agent_run_usage import TICKS_PER_SECOND, accuracy, process_rows, process_tree, recommend
 
 DEFAULT_PORT = 8767
@@ -282,6 +282,9 @@ def agent_jobs(paths, locks, processes, warnings, now, *, running, previous=None
         rows.append(dict(
             id=path.stem if not running else text(record.get("id")) or path.stem,
             pid=holder or number(record.get("pid"), minimum=1),
+            priority="background" if priorities.background(record) else "normal",
+            protected=record.get("protected") is True,
+            legacy="priority" not in record,
             liveness=liveness, label=text(record.get("label")),
             cwd=text(record.get("cwd")) or processes.cwd(holder),
             command=text(record.get("command")) or processes.command(holder),
@@ -355,6 +358,8 @@ def completion_history(state, warnings):
         if None in (waited, held, when) or when > 8.64e12 or type(code) is not int:
             continue
         history.append(dict(time=when, label=text(event.get("label")), cwd=text(event.get("cwd")),
+                            priority="background" if priorities.background(event) else "normal",
+                            protected=event.get("protected") is True,
                             wait_seconds=waited, hold_seconds=held, exit_code=code,
                             exclusive=event.get("exclusive") is True, **completion_usage(event)))
         if len(history) == HISTORY_ROWS:
@@ -474,8 +479,9 @@ class Snapshot:
                 gpu = configured_gpu(config)
                 if gpu:
                     machine.update(vram_used=gpu[2])
-                budget = budget_for(config, host, gpu)
-        except (OSError, KeyError, ValueError):
+                policy = priorities.policy(self.state, memory, lambda path: read_file(path)[0])
+                budget = budget_for(config, host, gpu, policy)
+        except (OSError, KeyError, ValueError, RecursionError):
             warnings.append("The current budget or host counters could not be read.")
         cpu = cpu_times(self.proc)
         machine["busy_cores"] = None
@@ -490,22 +496,23 @@ class Snapshot:
         running, complete_running = agent_jobs(
             (self.state / f"slot-{i}.lock" for i in range(SLOTS)), locks, processes, warnings, now,
             running=True, previous=self.previous, interval=now - self.sampled)
+        waiting, complete_waiting = agent_jobs(
+            (path for name in ("waiting", "waiting-background")
+             for path in sorted((self.state / name).glob("*.json"))), locks, processes, warnings, now, running=False)
         if budget:
             active = [job for job in running if job["liveness"] == "active"]
-            reading = measure_cpu(self.state, bool(active), cores=budget.total_cores)
-            budget = cpu_budget(budget, reading, active, now)
+            budget, reading = sample_budget(self.state, budget, active, now, waiting)
             machine.update(asdict(budget))
             if reading.source == "short window":
                 machine["busy_cores"] = reading.busy
-        waiting, complete_waiting = agent_jobs(
-            sorted((self.state / "waiting").glob("*.json")), locks, processes, warnings, now, running=False)
         try:
             claim = exclusive_claim(self.state)
         except OSError:
             warnings.append("The machine-exclusive drain marker could not be read.")
             complete_waiting = False
             claim = None
-        waiting = ordered_waiters(waiting, now, budget.aging if budget else 300, claim)
+        waiting = ordered_waiters(waiting, now, budget.aging if budget else 300, claim,
+                                  budget=budget, running=running)
         admission_reasons(waiting, running, budget, now, locks.available and complete_running and complete_waiting)
         machine.update(reserved_cores=sum(job["cores"] for job in running if job["liveness"] == "active"),
                        reserved_mem=sum(job["mem"] for job in running if job["liveness"] == "active"),

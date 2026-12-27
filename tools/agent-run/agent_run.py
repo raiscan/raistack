@@ -15,9 +15,12 @@ import sys
 import tempfile
 import time
 
-from agent_run_cpu import mark_running, measure_cpu
+from agent_run_cpu import mark_running, measure_cpu, write_state
 import agent_run_logs as logs
 import agent_run_net as network
+import agent_run_priority as priorities
+from agent_run_priority import background, legacy
+import agent_run_scope as scope
 from agent_run_usage import UsageSampler, accuracy, recommend
 
 GIB = 1 << 30
@@ -179,19 +182,35 @@ class Budget:
     log_bypasses: bool = True
     log_agents: bool = True
     connectivity_targets: tuple = network.TARGETS
+    policy: priorities.Policy = priorities.Policy()
+    background_cores: float = None
 
     def allows(self, job):
-        return job["cores"] <= self.cores and job["mem"] <= self.mem and job.get("vram", 0) <= self.vram
+        return (job["cores"] <= self.cores and job["mem"] <= self.mem and job.get("vram", 0) <= self.vram
+                and (not background(job) or (job["mem"] <= self.policy.max_mem
+                                             and job.get("vram", 0) <= self.policy.max_vram)))
 
 
 def cpu_budget(budget, reading, running, now):
     if reading.source == "load average fallback":
         return budget
-    live = 0
+    live = spare = 0
     if reading.source == "short window":
-        startup = sum(job["cores"] for job in running if now - job["started"] < reading.window)
-        live = (budget.total_cores or budget.cores) - budget.reserve_cores - reading.busy - startup
-    return replace(budget, live_cores=live, cpu_signal=reading.source, cpu_settling=reading.settling)
+        new = [job for job in running if now - job["started"] < reading.window]
+        free = (budget.total_cores or budget.cores) - budget.reserve_cores - reading.busy
+        spare = free - sum(job["cores"] for job in new)
+        live = free + reading.background - sum(job["cores"] for job in new if not background(job))
+    return replace(budget, live_cores=live, background_cores=spare,
+                   cpu_signal=reading.source, cpu_settling=reading.settling)
+
+
+def sample_budget(root, budget, running, now, waiting, *, write=False):
+    # Give an aged normal head its fresh CPU window when the last normal
+    # lease leaves, even if a background command is still running.
+    active = bool(running) if any(map(legacy, waiting)) else any(not background(j) for j in running)
+    reading = measure_cpu(root, active, write=write, cores=budget.total_cores,
+                          background=[job for job in running if background(job)])
+    return cpu_budget(budget, reading, running, now), reading
 
 
 def read_budget(config_path):
@@ -199,7 +218,7 @@ def read_budget(config_path):
         config = json.loads(config_path.read_text())
     except FileNotFoundError:
         config = {}
-    return budget_for(config, host_resources(), configured_gpu(config))
+    return budget_for(config, host_resources(), configured_gpu(config), priorities.policy(config_path.parent, memory))
 
 
 def configured_gpu(config):
@@ -209,7 +228,7 @@ def configured_gpu(config):
     return gpu_resources(selector)
 
 
-def budget_for(config, host, gpu=None):
+def budget_for(config, host, gpu=None, policy=priorities.Policy()):
     if not isinstance(config, dict):
         raise ValueError("config.json must contain an object")
     unknown = config.keys() - {
@@ -261,7 +280,7 @@ def budget_for(config, host, gpu=None):
                   integer("aging_seconds", 300, 1), reserve_cores, reserve_mem,
                   vram, total_vram - used_vram - reserve_vram, reserve_vram, total_vram, address,
                   total_cores=total_cores, ticket_seconds=integer("ticket_seconds", 1200, 0),
-                  connectivity_targets=tuple(targets), **flags)
+                  connectivity_targets=tuple(targets), policy=policy, **flags)
 
 
 def exclusive_claim(state):
@@ -271,22 +290,42 @@ def exclusive_claim(state):
         return None
 
 
-def ordered_waiters(waiting, now, aging, claim=None):
+def ordered_waiters(waiting, now, aging, claim=None, *, budget=None, running=()):
+    # Only one old background waiter can join the aged normal queue. A new
+    # turn goes behind normals that were waiting at the previous start.
+    candidate = None
+    if budget and not any(job.get("protected") for job in running) and not any(map(legacy, waiting)):
+        oldest = min((job for job in waiting if background(job) and budget.allows(job)),
+                     key=lambda j: (j["queued"], j["id"]), default=None)
+        if oldest:
+            last = budget.policy.last_turn
+            due = oldest["queued"] + budget.policy.after_seconds
+            if 0 < last <= now:
+                due = max(due, last + aging)
+            if now >= due:
+                candidate = oldest
+
     def priority(job):
         arrival = job["queued"]
+        if job is candidate:
+            return (0, due - aging, job["id"])
+        if background(job):
+            return (2, arrival, job["id"])
         if job.get("exclusive") and job["id"] == claim:
             return (-1, arrival, job["id"])
         if now - arrival >= aging:
             return (0, arrival, job["id"])
         return (1, job["estimate"], arrival, job["id"])
 
-    return sorted(waiting, key=priority)
+    return [dict(job, protected=job is candidate) if background(job) else job
+            for job in sorted(waiting, key=priority)]
 
 
-def headroom(running, budget):
+def headroom(running, budget, *, spare=False):
     # Reservations constrain total demand, while live counters protect against
     # desktop apps and jobs outside the queue. Neither is a hard OS quota.
-    cores = min(budget.cores - sum(job["cores"] for job in running), budget.live_cores)
+    live = budget.background_cores if spare and budget.background_cores is not None else budget.live_cores
+    cores = min(budget.cores - sum(job["cores"] for job in running if spare or not background(job)), live)
     mem = min(budget.mem - sum(job["mem"] for job in running), budget.live_mem)
     vram = min(budget.vram - sum(job.get("vram", 0) for job in running), budget.live_vram)
     return cores, mem, vram
@@ -303,7 +342,8 @@ def exclusive_turn(waiting, running, budget):
     for job in running:
         if job.get("exclusive"):
             return job, "running"
-    head = next((job for job in waiting if budget.allows(job)), None)
+    head = next((job for job in waiting if budget.allows(job)
+                 and (not background(job) or job.get("protected"))), None)
     if head and head.get("exclusive"):
         return head, "draining"
     return None, None
@@ -333,97 +373,139 @@ def exclusive_wait_reason(job, running, turn, window=0):
     if blocker and (phase == "running" or blocker["id"] != job["id"] or running):
         if phase == "draining" and not running:
             phase = "has priority"
-        return f"Exclusive job {blocker['label'] or blocker['id']} {phase}"
+        return f"Exclusive job {blocker.get('label') or blocker['id']} {phase}"
     if job.get("exclusive") and running:
         return "Waiting for running jobs to finish"
-    if job.get("exclusive") and not blocker:
+    if job.get("exclusive") and not blocker and (not background(job) or job.get("protected")):
         return "Exclusive job must reach the front"
     return None
 
 
-def should_drain(job, running, budget, now):
+def should_drain(job, running, budget, now, mixed, available):
     # An idle queue cannot free more capacity by waiting for its own jobs.
-    return bool(running) and now - job["queued"] >= budget.aging
+    if background(job):
+        return bool(running) and job.get("protected")
+    return (bool(running) and now - job["queued"] >= budget.aging
+            and (mixed or any(not background(other) for other in running)
+                 or not fits(job, budget.cores, *available[1:]) or gpu_conflict(job, running)))
 
 
 def cpu_retry(waiting, running, budget, now):
-    if running or not budget.cpu_settling:
+    if not budget.cpu_settling or any(not background(job) for job in running):
         return False
     head = next((job for job in waiting if budget.allows(job)), None)
+    if head and background(head):
+        return False
     return bool(head and now - head["queued"] >= budget.aging
                 and head["cores"] > budget.live_cores
                 and fits(head, budget.cores, budget.live_mem, budget.live_vram))
 
 
-def select(waiting, running, budget, now, has_slot, turn):
-    if not has_slot or cpu_retry(waiting, running, budget, now):
-        return None
-    blocker, _ = turn
-    if blocker:
-        if running:
-            window = backfill_window(running, now)
-            waiting = [job for job in waiting if backfills(job, turn, window)]
+def leaves_room(job, other, available):
+    """CPU is reclaimable. Both requests must fit together on everything else."""
+    _, mem, vram = available
+    return (not job.get("exclusive") and not other.get("exclusive")
+            and job["mem"] + other["mem"] <= mem and not gpu_conflict(job, [other])
+            and (not job.get("vram") or not other.get("vram")
+                 or job["vram"] + other["vram"] <= vram))
+
+
+def limits(job, running, budget, available):
+    cores, mem, vram = available
+    reasons = []
+    if job["cores"] > cores and not job.get("protected"):
+        if budget.cpu_signal == "sampling":
+            reasons.append("Sampling CPU")
+        elif job["cores"] > budget.live_cores:
+            reasons.append("Live CPU usage" if budget.cpu_signal == "short window" else "Live CPU load")
         else:
-            waiting = [blocker]
-    available = headroom(running, budget)
-    for job in waiting:
-        if not budget.allows(job):
+            reasons.append("Reserved CPU capacity")
+    if job["mem"] > mem:
+        reasons.append("Live memory headroom" if job["mem"] > budget.live_mem
+                       else "Reserved memory capacity")
+    if job.get("vram") and job["vram"] > vram:
+        reasons.append("Live VRAM headroom" if job["vram"] > budget.live_vram
+                       else "Reserved VRAM capacity")
+    if conflict := gpu_conflict(job, running):
+        reasons.append(conflict)
+    return " · ".join(reasons)
+
+
+def background_limit(job, running, normal, budget, spare, window):
+    policy = budget.policy
+    active = [other for other in running if background(other)]
+    if job["mem"] + sum(other["mem"] for other in active) > policy.max_mem:
+        return "Background memory ceiling"
+    if job.get("vram") and job["vram"] + sum(other.get("vram", 0) for other in active) > policy.max_vram:
+        return "Background VRAM ceiling"
+    if job.get("protected"):
+        return None
+    if min(budget.mem, job["mem"] + policy.keep_mem) > spare[1]:
+        return "Keeping memory free for normal jobs"
+    if job.get("vram") and min(budget.vram, job["vram"] + policy.keep_vram) > spare[2]:
+        return "Keeping VRAM free for normal jobs"
+    for other in normal:
+        # Use only the existing normal drain. Background work cannot extend
+        # its own backfill window by starting another job.
+        if other.get("exclusive") and not job.get("exclusive") and job["estimate"] <= window:
             continue
-        if (not job.get("exclusive") or blocker is not None) and (
-                fits(job, *available) and not gpu_conflict(job, running)):
-            return job["id"]
-        if should_drain(job, running, budget, now):
-            break
+        if not leaves_room(job, other, spare) or len(running) + 1 >= SLOTS:
+            return "Protecting a blocked normal waiter"
     return None
 
 
-def admission_reasons(waiting, running, budget, now, complete):
-    has_slot = len(running) < SLOTS
-    turn = exclusive_turn(waiting, running, budget) if budget and complete else (None, None)
-    selected = select(waiting, running, budget, now, has_slot, turn) if budget and complete else None
-    cores, mem, vram = headroom(running, budget) if budget else (0, 0, 0)
-    retrying_cpu = budget and complete and cpu_retry(waiting, running, budget, now)
+def select(waiting, running, budget, now, has_slot, turn, *, explain=False):
+    """One decision for admission, waiting messages and dashboard snapshots."""
+    spare = headroom(running, budget, spare=True)
+    normal = [job for job in waiting if not background(job) and budget.allows(job)]
+    # An old launcher can vote for a different normal waiter if it sees
+    # fewer free cores than we do. Use its accounting until it has started.
+    mixed = any(map(legacy, normal))
+    available = spare if mixed else headroom(running, budget)
+    retry = cpu_retry(waiting, running, budget, now)
     window = backfill_window(running, now)
-    draining = False
-    earlier_ready = False
+    normal_window = backfill_window([job for job in running if not background(job)], now)
+    draining = selected = None
     for position, job in enumerate(waiting, 1):
-        if not budget or not complete:
-            reason = "Admission unknown"
-        elif not budget.allows(job):
-            reason = "Exceeds machine budget"
-        elif conflict := exclusive_wait_reason(job, running, turn, window):
+        low = background(job) and not job.get("protected")
+        if not budget.allows(job):
+            reason = "Exceeds background ceiling" if background(job) else "Exceeds machine budget"
+        elif mixed and low:
+            reason = "Waiting for legacy launchers"
+        elif conflict := exclusive_wait_reason(job, running, turn, normal_window if low else window):
             reason = conflict
         elif not has_slot:
             reason = "All lease slots occupied"
-        elif retrying_cpu:
+        elif retry:
             reason = "Refreshing CPU after queue drained"
-        elif earlier_ready:
+        elif selected:
             reason = "Earlier waiter can start"
-        elif draining:
-            reason = "Draining for aged waiter"
-        elif selected == job["id"]:
-            reason = "Ready in this snapshot"
-            earlier_ready = True
+        elif draining and not (draining.get("protected") and not background(job)
+                               and leaves_room(job, draining, available)):
+            reason = "Reserving a background turn" if background(draining) else "Draining for aged waiter"
         else:
-            limits = []
-            if job["cores"] > cores:
-                if budget.cpu_signal == "sampling":
-                    limits.append("Sampling CPU")
-                elif job["cores"] > budget.live_cores:
-                    limits.append("Live CPU usage" if budget.cpu_signal == "short window" else "Live CPU load")
-                else:
-                    limits.append("Reserved CPU capacity")
-            if job["mem"] > mem:
-                limits.append("Live memory headroom" if job["mem"] > budget.live_mem
-                              else "Reserved memory capacity")
-            if job["vram"] and job["vram"] > vram:
-                limits.append("Live VRAM headroom" if job["vram"] > budget.live_vram
-                              else "Reserved VRAM capacity")
-            if conflict := gpu_conflict(job, running):
-                limits.append(conflict)
-            reason = " · ".join(limits)
-            draining = should_drain(job, running, budget, now)
-        job.update(position=position, admission=reason)
+            reason = limits(job, running, budget, spare if low else available)
+            if not reason and background(job):
+                reason = background_limit(job, running, normal, budget, spare, normal_window)
+            if not reason:
+                selected = job["id"]
+                if not explain:
+                    return selected
+                reason = "Ready in this snapshot"
+            elif should_drain(job, running, budget, now, mixed, available):
+                draining = job
+        if explain:
+            job.update(position=position, admission=reason)
+    return selected
+
+
+def admission_reasons(waiting, running, budget, now, complete):
+    if not budget or not complete:
+        for position, job in enumerate(waiting, 1):
+            job.update(position=position, admission="Admission unknown")
+        return None
+    return select(waiting, running, budget, now, len(running) < SLOTS,
+                  exclusive_turn(waiting, running, budget), explain=True)
 
 
 def acquire(stream):
@@ -470,6 +552,13 @@ class Queue:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.waiting = root / "waiting"
         self.waiting.mkdir(exist_ok=True, mode=0o700)
+        # Old launchers may count our leases, but must never elect a waiter
+        # that is deferring to them. Both directories share the same gate.
+        self.background = root / "waiting-background"
+        self.background.mkdir(exist_ok=True, mode=0o700)
+
+    def directory(self, job):
+        return self.background if background(job) else self.waiting
 
     @contextmanager
     def gate(self):
@@ -490,7 +579,8 @@ class Queue:
         waiting = []
         self.tickets = 0
         sample = network.entry(self.root)
-        for path in self.waiting.glob("*.json"):
+        paths = (path for folder in (self.waiting, self.background) for path in folder.glob("*.json"))
+        for path in paths:
             with path.open("r+") as stream:
                 if not acquire(stream):
                     waiting.append(json.load(stream))
@@ -525,7 +615,7 @@ class Queue:
 
     def attach(self, job):
         """Lock the detached ticket for the same command and inherit its place."""
-        for path in self.waiting.glob("*.json"):
+        for path in self.directory(job).glob("*.json"):
             stream = path.open("r+")
             try:
                 free = acquire(stream)
@@ -593,7 +683,8 @@ class Queue:
                                 print(f"agent-run: re-attached to its queued ticket from "
                                       f"{display_duration(now - job['queued'])} ago", file=sys.stderr)
                     if waiter is None:
-                        fd, name = tempfile.mkstemp(suffix=".json", dir=self.waiting)
+                        prefix = "bg-" if background(job) else "tmp"
+                        fd, name = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=self.directory(job))
                         path = Path(name)
                         waiter = os.fdopen(fd, "w")
                         try:
@@ -606,10 +697,10 @@ class Queue:
                             path.unlink()
                             raise
                     claim = exclusive_claim(self.root)
-                    waiting = ordered_waiters(self.waiters(prune=budget), now, budget.aging, claim)
                     running, free = self.slots()
-                    reading = measure_cpu(self.root, bool(running), write=True, cores=budget.total_cores)
-                    budget = cpu_budget(budget, reading, running, now)
+                    waiting = ordered_waiters(self.waiters(prune=budget), now, budget.aging, claim,
+                                              budget=budget, running=running)
+                    budget, _ = sample_budget(self.root, budget, running, now, waiting, write=True)
                     turn = exclusive_turn(waiting, running, budget)
                     blocker, phase = turn
                     next_claim = blocker["id"] if phase == "draining" else None
@@ -620,39 +711,41 @@ class Queue:
                         drain.unlink(missing_ok=True)
                         if next_claim is not None:
                             drain.symlink_to(next_claim)
-                    selected = select(waiting, running, budget, now, free is not None, turn)
+                    selected = select(waiting, running, budget, now, free is not None, turn, explain=True)
+                    mine = next(candidate for candidate in waiting if candidate["id"] == job["id"])
                     if blocked is not None:
                         reasons = job.setdefault("wait_reasons", {})
                         reasons[blocked[1]] = round(reasons.get(blocked[1], 0) + now - blocked[0], 3)
                     if selected != job["id"]:
                         # Attribute the time until the next poll to what blocks this job now.
-                        admission_reasons(waiting, running, budget, now, True)
-                        mine = next(candidate for candidate in waiting if candidate["id"] == job["id"])
                         blocked = (now, mine["admission"] or "Unknown")
                     if selected == job["id"] and not signals.pending:
                         lease = free.open("a+")
                         if not acquire(lease):
                             raise RuntimeError("Slot unexpectedly changed under the admission gate")
                         job["started"] = now
+                        if mine.get("protected"):
+                            job["protected"] = True
+                            write_state(self.root, {"started": now}, priorities.LAST_TURN)
                         if uses_gpu(job):
                             job["gpu"] = budget.gpu
                         write_record(lease, job)
-                        if not running:
+                        if not background(job) and not any(not background(j) for j in running):
                             mark_running(self.root)
                         path.unlink()
                         if next_claim == selected:
                             drain.unlink()
                         break
-                    ahead = next(index for index, candidate in enumerate(waiting)
-                                 if candidate["id"] == job["id"])
+                    ahead = mine["position"] - 1
                 if now >= notice:
                     if not notice and "key" in job:
                         print(f"agent-run: if this call is stopped while waiting, re-run the same command "
                               f"within {display_duration(budget.ticket_seconds)} to keep its place",
                               file=sys.stderr)
-                    print(f"agent-run: waiting for {job_resources(job)}; "
+                    print(f"agent-run: {job['priority']} waiting for {job_resources(job)}; "
                           f"{ahead} {'job' if ahead == 1 else 'jobs'} ahead "
-                          f"({now - job['queued']:.0f}s waited)", file=sys.stderr, flush=True)
+                          f"({now - job['queued']:.0f}s waited) · {json.dumps(mine['admission'])[1:-1]}",
+                          file=sys.stderr, flush=True)
                     notice = now + 15
                 if self.tickets:
                     # Outside the gate: the probe runs in a background thread.
@@ -676,6 +769,9 @@ class Queue:
         needs_gpu = job.get("vram") or (job.get("gpu_exclusive") and not job.get("exclusive"))
         if needs_gpu and not budget.total_vram:
             raise ValueError("Request needs the GPU, but no GPU with readable amdgpu VRAM counters was found")
+        if background(job) and (job["mem"] > budget.policy.max_mem or job.get("vram", 0) > budget.policy.max_vram):
+            raise ValueError(f"Request exceeds background ceiling of {display_memory(budget.policy.max_mem)}"
+                             f" / {display_memory(budget.policy.max_vram)} VRAM")
         if not budget.allows(job):
             raise ValueError(f"Request {job_resources(job)} exceeds machine budget "
                              f"of {resources(budget.cores, budget.mem, job.get('vram') and budget.vram)}")
@@ -685,12 +781,11 @@ class Queue:
             budget = self.budget()
             now = time.monotonic()
             running, _ = self.slots()
-            reading = measure_cpu(self.root, bool(running), cores=budget.total_cores)
-            budget = cpu_budget(budget, reading, running, now)
             detached = []
             waiting = ordered_waiters(self.waiters(detached=detached), now, budget.aging,
-                                      exclusive_claim(self.root))
-            turn = exclusive_turn(waiting, running, budget)
+                                      exclusive_claim(self.root), budget=budget, running=running)
+            budget, _ = sample_budget(self.root, budget, running, now, waiting)
+            admission_reasons(waiting, running, budget, now, True)
         sample = network.entry(self.root)
         if sample is not None and not budget.ticket_offline_pause:
             sample = dict(sample, online=True)
@@ -714,14 +809,11 @@ class Queue:
                 cwd = json.dumps(job["cwd"], ensure_ascii=True)[1:-1]
                 suffix = ""
                 if state == "waiting":
-                    reason = exclusive_wait_reason(job, running, turn, backfill_window(running, now))
-                    if reason is None and cpu_retry(waiting, running, budget, now):
-                        reason = "Refreshing CPU after queue drained"
-                    if reason:
-                        suffix = "  |  " + json.dumps(reason)[1:-1]
+                    suffix = "  |  " + json.dumps(job["admission"])[1:-1]
                 elif state == "detached":
                     suffix = "  |  " + ticket_left(job, budget.ticket_seconds, sample, boot)
-                print(f"{state} {label}  |  pid {job['pid']}  |  "
+                priority = job.get("priority", "normal") + (" (protected)" if job.get("protected") else "")
+                print(f"{state} {label}  |  {priority}  |  pid {job['pid']}  |  "
                       f"{job_resources(job)}  |  "
                       f"{now - job[since]:.1f}s  |  {cwd}{suffix}")
 
@@ -750,16 +842,26 @@ class Queue:
         count = failures = exclusive = 0
         totals, maxima = [0., 0.], [0., 0.]
         labels = defaultdict(lambda: [0, 0, 0])
+        classes = defaultdict(lambda: [0, 0., 0.])
+        reasons = defaultdict(float)
         for event in self.events():
             count += 1
             failures += event["exit_code"] != 0
             exclusive += event.get("exclusive") is True
+            priority = event.get("priority", "normal")
+            group = classes[priority]
+            group[0] += 1
+            group[1] += event["wait_seconds"]
+            group[2] = max(group[2], event["wait_seconds"])
+            if background(event):
+                for reason, seconds in event.get("wait_reasons", {}).items():
+                    reasons[reason] += seconds
             for i, name in enumerate(("wait_seconds", "hold_seconds")):
                 totals[i] += event[name]
                 maxima[i] = max(maxima[i], event[name])
             if event.get("usage"):
                 overused, overasked = accuracy(event)
-                counts = labels[event["label"]]
+                counts = labels[priority, event["label"]]
                 counts[0] += 1
                 counts[1] += bool(overused)
                 counts[2] += bool(overasked)
@@ -767,9 +869,13 @@ class Queue:
         if count:
             for label, total, maximum in zip(("wait", "hold"), totals, maxima):
                 print(f"{label}: mean {total / count:.2f}s, max {maximum:.2f}s")
-        for label, (measured, overused, overasked) in sorted(labels.items()):
+        for priority, (runs, wait, longest) in sorted(classes.items()):
+            print(f"{priority}: {runs} completed, wait mean {wait/runs:.2f}s, max {longest:.2f}s")
+        for reason, seconds in sorted(reasons.items(), key=lambda pair: -pair[1]):
+            print(f"background waited {seconds:.2f}s for {json.dumps(reason)[1:-1]}")
+        for (priority, label), (measured, overused, overasked) in sorted(labels.items()):
             label = json.dumps(label)[1:-1]
-            print(f"{label}: {measured} measured, {overused} over-used, {overasked} over-asked")
+            print(f"[{priority}] {label}: {measured} measured, {overused} over-used, {overasked} over-asked")
 
     def suggest(self, label, shape):
         recent = defaultdict(lambda: deque(maxlen=SUGGEST_RUNS))
@@ -795,6 +901,8 @@ class Signals:
     def __init__(self):
         self.pending = None
         self.child = None
+        self.scope = None
+        self.cancelled = False
 
     @contextmanager
     def installed(self):
@@ -815,13 +923,27 @@ class Signals:
         if self.child is None:
             self.pending = self.pending or signum
         else:
-            self.forward(signum)
+            self.cancel(signum)
 
-    def run(self, command, lease, java_cores, gpu):
+    def cancel(self, signum):
+        self.forward(signum)
+        if self.scope and not self.cancelled:
+            self.cancelled = True
+            signal.alarm(2)  # A background command can ignore the forwarded signal.
+
+    def kill_group(self, *_):
+        if self.child:
+            self.forward(signal.SIGKILL)
+
+    def run(self, command, lease, java_cores, job):
         if self.pending:
             return 128 + self.pending, None
 
-        environment = dict(os.environ, **{LEASE_ENV: str(lease)})
+        environment = dict(os.environ, **{LEASE_ENV: str(lease)}, AGENT_RUN_PRIORITY=job["priority"])
+        if background(job):
+            self.scope = scope.unit(job)
+            command = [sys.executable, "-I", "-S", scope.__file__, self.scope, *command]
+            previous_alarm = signal.signal(signal.SIGALRM, self.kill_group)
         if java_cores is not None:
             options = environment.get("JAVA_TOOL_OPTIONS", "")
             environment["JAVA_TOOL_OPTIONS"] = f"{options} -XX:ActiveProcessorCount={java_cores}".strip()
@@ -838,13 +960,20 @@ class Signals:
 
         # A signal received while Popen was creating the group is still pending.
         if self.pending:
-            self.forward(self.pending)
-        sampler = UsageSampler(self.child.pid, started, gpu)
+            self.cancel(self.pending)
+        sampler = UsageSampler(self.child.pid, started, job.get("gpu"))
         try:
             _, status, rusage = os.wait4(self.child.pid, 0)
             ended = time.monotonic()
             code = self.child.returncode = os.waitstatus_to_exitcode(status)
         finally:
+            if self.scope:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous_alarm)
+                if self.cancelled:
+                    self.kill_group()
+                    # Even descendants that changed sessions stay in the scope.
+                    scope.quiet("systemctl", "--user", "kill", "--signal=KILL", self.scope)
             self.child = None
             sampler.stop()
         return (128 - code if code < 0 else code), sampler.usage(ended, rusage)
@@ -929,11 +1058,16 @@ def update(source=None, out=sys.stdout):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, usage=(
         "%(prog)s [--mem 4G] [--cores 4] [--vram 8G] [--gpu-exclusive] [--exclusive] "
-        "[--est 10m] [--label LABEL] [--key KEY] [--java-cores] -- COMMAND ...\n"
+        "[--est 10m] [--label LABEL] [--key KEY] [--java-cores] [--priority CLASS] -- COMMAND ...\n"
+        "       %(prog)s --set-priority PATTERN CLASS | --remove-priority PATTERN | --list-priorities\n"
         "       %(prog)s --suggest --label LABEL [-- COMMAND ...]\n"
         "       %(prog)s --status | --stats | --bypasses | --watch-bypasses | --dashboard [--port N]"
         " | --audit-transcripts | --update"))
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--set-priority", nargs=2, metavar=("PATTERN", "CLASS"),
+                      help="set a project path glob to normal or background")
+    mode.add_argument("--remove-priority", metavar="PATTERN", help="remove a project priority rule")
+    mode.add_argument("--list-priorities", action="store_true", help="list project priority rules")
     mode.add_argument("--status", action="store_true", help="show running and waiting jobs")
     mode.add_argument("--stats", action="store_true", help="summarize completed-job telemetry")
     mode.add_argument("--bypasses", action="store_true",
@@ -947,6 +1081,7 @@ def main(argv=None):
     mode.add_argument("--update", action="store_true", help="fast-forward this installation's Git checkout")
     parser.add_argument("--port", type=int, help="dashboard port (default: 8767)")
     parser.add_argument("--mem", help="estimated memory, such as 4G")
+    parser.add_argument("--priority", choices=priorities.CLASSES, help="override the environment and project class")
     parser.add_argument("--cores", type=int, help="estimated CPU cores")
     parser.add_argument("--vram", help="estimated GPU memory, such as 8G (default: no GPU use)")
     parser.add_argument("--gpu-exclusive", action="store_true",
@@ -961,18 +1096,18 @@ def main(argv=None):
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
     command = argv[split + 1:]
-    observation = (args.status or args.stats or args.dashboard or args.update or args.suggest
+    manage = args.set_priority is not None or args.remove_priority is not None or args.list_priorities
+    observation = (manage or args.status or args.stats or args.dashboard or args.update or args.suggest
                    or args.bypasses or args.watch_bypasses or args.audit_transcripts)
     if args.port is not None and (not args.dashboard or not 0 <= args.port <= 65535):
         parser.error("--port requires --dashboard and must be between 0 and 65535")
     reservations = (args.java_cores or args.gpu_exclusive or args.exclusive or any(
-        value is not None for value in (args.mem, args.cores, args.vram, args.est, args.key)))
+        value is not None for value in (args.mem, args.cores, args.vram, args.est, args.key, args.priority)))
     if args.suggest:
         if not args.label or reservations or (split < len(argv) and not command):
             parser.error("--suggest requires --label and accepts an optional command shape after --")
     elif observation and (split < len(argv) or reservations or args.label is not None):
-        parser.error("--status, --stats, --bypasses, --dashboard and --update "
-                     "do not take a command or resource options")
+        parser.error("this operation does not take a command or resource options")
     if not observation and not command:
         parser.error("supply a command after --")
 
@@ -1000,6 +1135,9 @@ def main(argv=None):
             serve(state, DEFAULT_PORT if args.port is None else args.port)
             return 0
         queue = Queue(state)
+        if manage:
+            priorities.manage(queue, args)
+            return 0
         if args.suggest:
             return queue.suggest(args.label, display_command(command))
         if observation:
@@ -1012,6 +1150,7 @@ def main(argv=None):
         if cores <= 0:
             raise ValueError("--cores must be positive")
         job = dict(cores=cores, mem=mem, vram=0 if args.vram is None else memory(args.vram),
+                   priority=priorities.resolve(state, args.priority, os.getcwd()),
                    exclusive=args.exclusive, gpu_exclusive=args.gpu_exclusive or args.exclusive,
                    estimate=estimate, pid=os.getpid(), cwd=os.getcwd(),
                    label=args.label or Path(command[0]).name, command=display_command(command))
@@ -1021,8 +1160,7 @@ def main(argv=None):
         with Signals().installed() as signals:
             try:
                 with queue.admission(job, signals, keyed=args.key is not None) as lease:
-                    code, used = signals.run(command, lease, cores if args.java_cores else None,
-                                             job.get("gpu"))
+                    code, used = signals.run(command, lease, cores if args.java_cores else None, job)
                     if used is not None:
                         job["usage"] = used
                     try:

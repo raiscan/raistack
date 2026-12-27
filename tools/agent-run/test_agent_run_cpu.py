@@ -73,3 +73,33 @@ class CpuSampleTests(unittest.TestCase):
         old = dict(cores=2, started=9)
         self.assertEqual(cpu_budget(base, reading, [new], 11).live_cores, 0)
         self.assertEqual(cpu_budget(base, reading, [old], 11).live_cores, 2)
+
+    def test_subtract_only_measured_background_work_over_the_same_window(self):
+        from agent_run import headroom
+        job = dict(id="bg", priority="background", cores=3, mem=1, started=1)
+        base = Budget(4, 8, 0, 8, 5, 0, 0)
+        with patch("agent_run_cpu.background_seconds", side_effect=[{"bg": 10}, {"bg": 12}, {"bg": 12}]):
+            self.observe(self.anchor(10, 1000, 1000), running=True)
+            busy = self.observe(self.anchor(11, 1400, 1000), running=True)
+            sleeping = self.observe(self.anchor(12, 1800, 1000), running=True)
+        budget = cpu_budget(base, busy, [job], 11)
+        self.assertEqual(headroom([job], budget)[0], 2)  # Two unrelated cores stay charged.
+        self.assertEqual(headroom([job], budget, spare=True)[0], 0)
+        self.assertEqual(cpu_budget(base, sleeping, [job], 12).live_cores, 0)
+        new = dict(job, started=12.9)
+        idle = self.observe(self.anchor(13, 1800, 1400), running=True)
+        self.assertEqual(cpu_budget(base, idle, [new], 13).live_cores, 4)
+        self.assertEqual(cpu_budget(base, idle, [new], 13).background_cores, 1)
+
+    def test_after_normal_drain_background_lease_does_not_suppress_cpu_retry(self):
+        from agent_run import sample_budget
+        base = Budget(4, 8, 0, 8, 5, 0, 0, total_cores=4)
+        running = [dict(id="bg", priority="background", cores=3, mem=1, started=1, estimate=30)]
+        waiting = [dict(id="big", priority="normal", cores=4, mem=2, queued=0),
+                   dict(id="small", priority="normal", cores=1, mem=1, queued=11)]
+        self.observe(self.anchor(10, 1000, 1000), running=True)
+        with patch("agent_run_cpu.read_anchor", return_value=self.anchor(11, 1300, 1100)), \
+                patch("agent_run_cpu.background_seconds", return_value={"bg": 0}):
+            budget, reading = sample_budget(self.root, base, running, 11, waiting)
+        self.assertTrue(reading.settling)
+        self.assertIsNone(select(waiting, running, budget, 11, True, (None, None)))
