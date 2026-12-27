@@ -25,14 +25,39 @@ def quiet(*args):
         return False
 
 
+def own_unit():
+    """The innermost scope or service we were started in, if the user manager knows it."""
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        if line.startswith("0::"):
+            _, manager, path = line.partition(f"/user@{os.getuid()}.service/")
+            units = [part for part in path.split("/") if part.endswith((".scope", ".service"))]
+            return units[-1] if manager and units else None
+    return None
+
+
+def start(name, weight):
+    # The same scope as systemd-run --user --scope, with this PID as its
+    # member. The agent's own unit takes it along when it is stopped, as it
+    # does with the jobs that stay inside.
+    properties = [("PIDs", "au", "1", str(os.getpid())), ("Slice", "s", "app.slice"),
+                  ("CPUWeight", "t", weight), ("IOWeight", "t", "1"),
+                  ("CollectMode", "s", "inactive-or-failed")]
+    if agent := own_unit():
+        properties += [("BindsTo", "as", "1", agent), ("After", "as", "1", agent)]
+    return quiet("busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                 "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
+                 name, "fail", str(len(properties)), *(word for entry in properties for word in entry), "0")
+
+
 def enter(name):
-    # Ask systemd for the same scope as systemd-run --user --scope, with
-    # this PID as its member. Only the setup call can fail or time out.
-    # The command is exec'd exactly once, with its original argv and lease.
-    if quiet("busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
-             name, "fail", "4", "PIDs", "au", "1", str(os.getpid()), "Slice", "s", "app.slice",
-             "CPUWeight", "t", "1", "IOWeight", "t", "1", "0"):
+    try:  # Should memory run out in spite of the queue, this job goes first.
+        Path("/proc/self/oom_score_adj").write_text("500")
+    except OSError:
+        pass
+    # Weight 0 is "idle" (systemd 252 and later), which gives way at once.
+    # Only the setup can fail or time out. The command is exec'd exactly
+    # once, with its original argv and lease.
+    if start(name, "0") or start(name, "1"):
         # StartTransientUnit queues the move asynchronously.
         try:
             for _ in range(50):

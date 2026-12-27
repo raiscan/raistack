@@ -12,6 +12,7 @@ import unittest
 
 import agent_run as queue
 from agent_run_priority import Policy
+import agent_run_scope as scope
 from test_agent_run import ROOT, RunnerFixture
 
 
@@ -232,8 +233,11 @@ if "/agent-run-" in path and os.nice(0) != 19:
     group = Path("/sys/fs/cgroup" + path)
     assert (group / "cpu.weight").read_text().strip() == "1"
     assert (group / "io.weight").read_text().split()[1] == "1"
+    if (group / "cpu.idle").exists():
+        assert (group / "cpu.idle").read_text().strip() == "1"
 else:
     assert os.nice(0) >= 19
+assert Path("/proc/self/oom_score_adj").read_text().strip() == "500"
 assert sys.argv[1] == "$HOME"
 sys.exit(47)
 """
@@ -264,6 +268,18 @@ sys.exit(47)
         self.stop_job("cpu")
         self.kill_child(fd)
         self.started("mem")
+
+    def test_background_command_goes_with_the_unit_its_agent_ran_in(self):
+        inside = ("systemd-run", "--user", "--scope", "--quiet")
+        if not scope.quiet(*inside, "true"):
+            self.skipTest("No systemd user manager")
+        plain, agent = self.command, f"agent-run-test-{os.getpid()}.scope"
+        self.command = lambda *args: [*inside, f"--unit={agent}", "--", *plain(*args)]
+        self.job("bound", 1, "1M", flags=self.low)
+        self.started("bound")
+        fd = self.child_fd("bound")
+        self.assertTrue(scope.quiet("systemctl", "--user", "kill", "--signal=KILL", agent))
+        self.assertTrue(select.select([fd], [], [], 4)[0])
 
     def test_background_cancellation_cleans_up_scope_even_across_sessions(self):
         code = """

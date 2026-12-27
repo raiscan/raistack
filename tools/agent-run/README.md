@@ -67,8 +67,8 @@ atomically to adjust the limits, which are reread at each poll. Defaults are
 {
   "projects": {},
   "max_mem": "8G",
-  "max_vram": "4G",
-  "keep_mem": "7G",
+  "max_vram": "6G",
+  "keep_mem": "4G",
   "keep_vram": "4G",
   "after_seconds": 900
 }
@@ -90,10 +90,15 @@ atomically to adjust the limits, which are reread at each poll. Defaults are
 * Normal jobs can reclaim background cores. The short CPU sample subtracts
   measured background CPU time from the same window. The load-average
   fallback stays conservative. On Linux with a systemd user manager,
-  `busctl` puts just the child in its own scope with `CPUWeight=1` and
-  `IOWeight=1`. Actual sharing depends on the controllers and I/O scheduler.
-  Without a scope the command uses nice 19 and attempts idle I/O priority
-  with `ionice`. That fallback gives weaker isolation between cgroups.
+  `busctl` puts just the child in its own scope with `CPUWeight=idle` (1
+  before systemd 252) and `IOWeight=1`. Actual sharing depends on the
+  controllers and I/O scheduler. Without a scope the command uses nice 19
+  and attempts idle I/O priority with `ionice`. That fallback gives weaker
+  isolation between cgroups.
+* The scope is bound to the unit the launcher runs in. When an agent and
+  everything in its scope is stopped, its background commands stop too, as
+  they would have done inside. If memory runs out all the same, the kernel
+  picks background commands first (`oom_score_adj` 500).
 
 ### How long can a background job wait?
 
@@ -475,11 +480,13 @@ tests.
 To compare policies, run `python3 replay.py STATE_DIR START` from this
 directory. Supply a directory of telemetry segments and the first Unix
 second of a six-hour window. It reads the priority settings, runs the
-selector with the original arrivals alone, then adds the same simulated
-jobs at normal and background priority. It prints counts and wait times
-only. Five independent submitters (change with `--agents`, default seed 47)
-continue submitting every three to ten minutes even when backlogged.
-The model holds measured durations, average CPU and peak memory constant,
-with a 32-core, 30 GiB machine and 16 GiB GPU, 8 GiB RAM and 2 GiB VRAM in
-use outside the queue. It models scheduling, without predicting the effect
-of CPU or disk contention on runtime.
+selector with the original arrivals alone, then adds five agents (change
+with `--agents`, default seed 47) at normal and at background priority.
+Each asks for one job, waits for it, thinks for one to seven minutes and
+asks for the next. It prints counts and wait times only, the recorded ones
+first. The model holds measured durations and average CPU constant, with a
+32-core, 30 GiB machine and 16 GiB GPU. Choose `--fill` (the typical share
+of its peak memory a job holds) and `--outside` (GiB in use outside the
+queue) so that the run without extra jobs comes close to the recorded
+waits. It models scheduling, without predicting the effect of CPU or disk
+contention on runtime.

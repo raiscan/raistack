@@ -16,8 +16,8 @@ LAST_TURN = "background-turn.json"
 @dataclass(frozen=True)
 class Policy:
     max_mem: int = 8 << 30
-    max_vram: int = 4 << 30
-    keep_mem: int = 7 << 30
+    max_vram: int = 6 << 30
+    keep_mem: int = 4 << 30
     keep_vram: int = 4 << 30
     after_seconds: int = 900
     last_turn: float = 0
