@@ -14,6 +14,12 @@ to itself. Use
 `agent-run --status` and `agent-run --stats` to inspect the queue. Keep the
 same `XDG_STATE_HOME` across cooperating agents and keep queued commands alive.
 
+Use `--priority background` for deferrable work such as batch renders or
+long test sweeps that should yield to other projects. Set a project and
+its worktrees with `agent-run --set-priority '~/code/projects/render*' background`.
+An explicit flag overrides `AGENT_RUN_PRIORITY`, which overrides the project
+rule, and child commands inherit the chosen class.
+
 Your place in the queue is kept. Waits can pass an hour, so give your
 command call a long timeout and wait for it. If your command call is killed
 or times out while it is still waiting, run the identical command again from
