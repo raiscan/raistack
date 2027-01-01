@@ -336,6 +336,26 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
+## Protecting the desktop from unqueued GPU jobs
+
+A full graphics card stalls the whole desktop, and the queue cannot hold back
+a job that skips it. `agent_run_guard.py` samples free VRAM once a second.
+After three samples in a row below 2 GiB, it picks the job holding the most
+VRAM among those an agent's shell started outside agent-run. It leaves jobs
+holding under 2 GiB alone, and never touches queued jobs, desktop apps or
+work you started. It reports the job in the journal and a desktop
+notification. With `--enforce` it also stops the job (SIGTERM, then SIGKILL
+after five seconds). `--list` shows the current candidates.
+
+```ini
+# ~/.config/systemd/user/agent-run-guard.service
+[Service]
+ExecStart=/usr/bin/python3 %h/code/tools/raistack/tools/agent-run/agent_run_guard.py --enforce
+Restart=on-failure
+[Install]
+WantedBy=default.target
+```
+
 ## Usage feedback
 
 Read the stderr feedback after each run. Use `--suggest --label "Build"`
